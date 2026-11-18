@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.16.1`
+- **Current package version:** `0.7.0-alpha.16.2`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -25,7 +25,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - Preserves manually marked sharp edges alongside `creaseAngle` smoothing without changing the visible mesh shape.
 - Reuses linked mesh geometry with VRML `DEF`/`USE` nodes to reduce file size.
 - Preserves separate object locations, rotations, and positive non-uniform scales while reusing geometry.
-- Preserves outward-facing triangle winding when mirrored or negative-scale transforms are baked.
+- Reuses mirrored linked meshes through a shared reflected geometry while keeping VRML transform scales positive and face winding outward.
 - Offers an optional maximum-optimization mode that also finds independent but identical geometry.
 - Omits `DEF` names from geometry that is not referenced by any `USE` statement.
 - Offers configurable decimal rounding without trailing zeroes.
@@ -50,13 +50,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.16.1.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.16.2.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.16.1.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.16.2.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -154,7 +154,7 @@ size. Start with 1 for the closest match to Blender.
 - Animation support in `0.7.0-alpha.16.1` covers evaluated mesh-object world-location, world-rotation, positive scale, shape keys and enabled modifier deformation on stable-vertex-count meshes, including IK driven armatures and meshes split into multiple Material Studio Shapes, all six VRML2 Material Studio fields across one or more exported material slots, and keyed render visibility. Compatible modifiers include Armature, Displace, Simple Deform, Lattice, Curve, and Geometry Nodes. Non-looping objects use independent click clocks by default or one optional synchronized click clock, and can optionally play once on load; looping animation remains synchronized. Scale that reaches zero or becomes negative, and topology-changing deformation are not yet exported.
 - Visibility animation uses a standard VRML97 `Script` and `Switch`. The target viewer must permit ECMAScript execution. An object that ends hidden cannot be clicked again because it has no visible surface; animate it back to visible by the final frame or use looping mode.
 - Geometry is triangulated during export.
-- Mirrored (negative-scale) and sheared object transforms are baked into coordinates rather than instanced because VRML97 `Transform` scale values must be positive. Reflected geometry has its triangle winding corrected for one-sided VRML viewers.
+- Mirrored (negative-scale) linked objects can reuse a separate reflected geometry when the remaining transform has no shear. A mesh used both normally and mirrored needs two geometry definitions because VRML97 `Transform` scale values must be positive. Sheared transforms are still baked per object. Reflected geometry has its triangle winding corrected for one-sided VRML viewers.
 - Linked objects whose evaluated geometry differs because of modifiers, colors, or UV data are not combined.
 - Custom split normals and specialized normal-editing modifier results are not written as explicit VRML normal arrays; ordinary shade smoothing, Smooth by Angle, and Mark Sharp boundaries are supported.
 - Blender shader node graphs are not converted to VRML materials. VRML2 Material Studio's stored VRML values are supported directly.

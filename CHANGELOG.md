@@ -2,6 +2,11 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.16.2 - 2026-11-18
+
+- Reused linked mirrored geometry by baking one canonical reflection per mesh instead of baking each reflected object's full transform.
+- Kept VRML97 transform scales positive and corrected reflected face winding.
+
 ## 0.7.0-alpha.16.1 - 2026-10-09
 
 - Fixed **Start Automatically** for non-looping animation by routing the world's entry time to each animation clock.

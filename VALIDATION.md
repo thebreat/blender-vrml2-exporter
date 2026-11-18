@@ -22,7 +22,7 @@ Run the manually marked sharp-edge integration check with:
 blender --background --factory-startup --python tests/blender_sharp_edge_integration_test.py
 ```
 
-Run the texture path-mode and Shape lighting checks inside Blender with:
+Run the texture path-mode, Shape lighting, and mirrored linked-geometry reuse checks inside Blender with:
 
 ```bash
 blender --background --factory-startup --python tests/blender_export_correctness_test.py

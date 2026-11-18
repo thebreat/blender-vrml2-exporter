@@ -1953,6 +1953,24 @@ def save_object(
             if geometry_cache is not None
             else None
         )
+        if (
+            transform is None
+            and geometry_cache is not None
+            and _matrix_flips_winding(export_matrix)
+        ):
+            # VRML97 Transform.scale must be positive. Move one fixed local
+            # reflection into the mesh so all mirrored linked copies can USE
+            # the same geometry, while their remaining transforms stay legal.
+            from mathutils import Matrix
+
+            reflection = Matrix.Identity(4)
+            reflection[0][0] = -1.0
+            mirrored_transform = _decompose_vrml_transform(
+                export_matrix @ reflection
+            )
+            if mirrored_transform is not None:
+                _apply_baked_transform(bm, reflection)
+                transform = mirrored_transform
         if transform is None:
             _apply_baked_transform(bm, export_matrix)
         bm.verts.index_update()

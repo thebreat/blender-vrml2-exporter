@@ -19,6 +19,7 @@ machine.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from contextlib import contextmanager
 
@@ -31,7 +32,7 @@ import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import bpy  # noqa: E402
-from mathutils import Matrix  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -406,6 +407,95 @@ def check_two_sided_faces(extension, root):
         )
 
 
+def check_mirrored_linked_geometry(extension, root):
+    """Reflected linked copies share a legal, separately mirrored mesh."""
+    meshes = []
+    objects = []
+    try:
+        for name, tip in (("wide", 1.0), ("narrow", 0.4)):
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata(
+                [(0, 0, 0), (1, 0, 0), (tip, 1, 0), (0, 0, 0.2)],
+                [],
+                [(0, 1, 2), (0, 2, 3)],
+            )
+            meshes.append(mesh)
+
+        for index, (mesh, mirrored) in enumerate((
+            (meshes[0], False), (meshes[0], False),
+            (meshes[0], True), (meshes[0], True),
+            (meshes[1], True), (meshes[1], True),
+        )):
+            obj = bpy.data.objects.new(f"Leaf {index}", mesh)
+            bpy.context.scene.collection.objects.link(obj)
+            obj.location = (index * 2.0, index * 0.3, 0.0)
+            obj.rotation_euler.z = index * 0.2
+            obj.scale = ((-1.0 if mirrored else 1.0), 1.2, 0.8)
+            objects.append(obj)
+
+        bpy.context.view_layer.update()
+        content = export(
+            extension,
+            root / "mirrored-linked.wrl",
+            geometry_reuse="LINKED",
+            use_color=False,
+            use_uv=False,
+        )
+        assert content.count("IndexedFaceSet {") == 3, content
+        assert content.count("geometry DEF ") == 3, content
+        assert content.count("geometry USE ") == 3, content
+        assert content.count("Transform {") == 6, content
+        for line in content.splitlines():
+            if line.strip().startswith("scale "):
+                assert all(float(value) > 0 for value in line.split()[1:]), line
+
+        definitions = {}
+        by_name = {obj.name: obj for obj in objects}
+        for block in content.split("# Object: '")[1:]:
+            name = block.split("'", 1)[0]
+            obj = by_name[name]
+            geometry = re.search(
+                r"geometry (?:DEF (Geometry_\d+) IndexedFaceSet|USE (Geometry_\d+))",
+                block,
+            )
+            assert geometry is not None, name
+            if geometry.group(1):
+                points = re.search(r"point \[ ([^\]]+) \]", block)
+                assert points is not None, name
+                values = [float(value) for value in points.group(1).split()]
+                definitions[geometry.group(1)] = [
+                    Vector(values[index:index + 3])
+                    for index in range(0, len(values), 3)
+                ]
+            local_points = definitions[geometry.group(1) or geometry.group(2)]
+
+            def field(label):
+                match = re.search(rf"^\s*{label} (.+)$", block, re.MULTILINE)
+                assert match is not None, (name, label)
+                return [float(value) for value in match.group(1).split()]
+
+            translation = field("translation")
+            rotation = field("rotation")
+            scale = field("scale")
+            transform = (
+                Matrix.Translation(Vector(translation))
+                @ Matrix.Rotation(rotation[3], 4, Vector(rotation[:3]))
+                @ Matrix.Diagonal((*scale, 1.0))
+            )
+            exported = sorted(transform @ point for point in local_points)
+            expected = sorted(obj.matrix_world @ vertex.co for vertex in obj.data.vertices)
+            assert len(exported) == len(expected), name
+            assert all(
+                (actual - original).length < 0.0001
+                for actual, original in zip(exported, expected)
+            ), name
+    finally:
+        for obj in objects:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        for mesh in meshes:
+            bpy.data.meshes.remove(mesh)
+
+
 def main():
     extension = load_extension()
     clear_scene()
@@ -415,6 +505,7 @@ def main():
             check_path_modes(extension, root)
             check_textured_shape_is_lit(extension, root)
             check_two_sided_faces(extension, root)
+            check_mirrored_linked_geometry(extension, root)
         finally:
             # Leave no fixture behind for a following run, whether or not an
             # assertion above failed.
