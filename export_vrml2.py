@@ -13,6 +13,8 @@ import math
 import os
 import stat
 import tempfile
+from array import array
+from contextlib import contextmanager
 
 import bmesh
 import bpy
@@ -38,6 +40,20 @@ _VRML2_MATERIAL_DEFAULTS = {
     "shininess": 0.2,
     "transparency": 0.0,
 }
+
+_VRML2_MATERIAL_POINTER_NAME = "vrml2_material"
+
+_VRML2_ANIMATED_COLOR_FIELDS = (
+    ("diffuse_color", "DiffuseColor", "diffuseColor"),
+    ("emissive_color", "EmissiveColor", "emissiveColor"),
+    ("specular_color", "SpecularColor", "specularColor"),
+)
+
+_VRML2_ANIMATED_SCALAR_FIELDS = (
+    ("ambient_intensity", "AmbientIntensity", "ambientIntensity"),
+    ("shininess", "Shininess", "shininess"),
+    ("transparency", "Transparency", "transparency"),
+)
 
 
 def _clamp_material_value(value, default):
@@ -69,6 +85,32 @@ def _material_studio_settings(material):
     """Read VRML2 Material Studio data without importing or requiring that add-on."""
     if material is None:
         return None
+
+
+    # When Material Studio is enabled, its RNA PropertyGroup is the live source
+    # Blender evaluates for keyframes. The ID properties below are a portable
+    # static-export snapshot and may not be refreshed during frame evaluation.
+    live_properties = getattr(material, _VRML2_MATERIAL_POINTER_NAME, None)
+    if (
+        live_properties is not None
+        and bool(getattr(live_properties, "initialized", False))
+        and bool(getattr(live_properties, "enabled", False))
+    ):
+        settings = {}
+        for field in ("diffuse_color", "emissive_color", "specular_color"):
+            default = _VRML2_MATERIAL_DEFAULTS[field]
+            settings[field] = _clamp_material_color(
+                getattr(live_properties, field, default),
+                default,
+            )
+        for field in ("ambient_intensity", "shininess", "transparency"):
+            default = _VRML2_MATERIAL_DEFAULTS[field]
+            settings[field] = _clamp_material_value(
+                getattr(live_properties, field, default),
+                default,
+            )
+        return settings
+
     try:
         initialized = bool(material.get(_VRML2_MATERIAL_KEYS["initialized"], False))
         enabled = bool(material.get(_VRML2_MATERIAL_KEYS["enabled"], False))
@@ -457,6 +499,60 @@ def _write_face_indices(fw, faces, index_for_loop):
         fw("-1 ")
 
 
+_NORMAL_LAYERS = ("vrml_normal_x", "vrml_normal_y", "vrml_normal_z")
+
+
+def _store_corner_normals(bm, mesh):
+    """Carry Blender's shading directions through triangulation and material splits."""
+    normals = mesh.corner_normals
+    float_layers = bm.loops.layers.float
+    layers = [float_layers.get(name) or float_layers.new(name) for name in _NORMAL_LAYERS]
+    for face in bm.faces:
+        indices = {
+            mesh.loops[index].vertex_index: index
+            for index in mesh.polygons[face.index].loop_indices
+        }
+        for loop in face.loops:
+            for layer, component in zip(layers, normals[indices[loop.vert.index]].vector):
+                loop[layer] = component
+
+
+def _write_corner_normals(fw, bm, normal_transform):
+    from mathutils import Vector
+
+    layers = [bm.loops.layers.float[name] for name in _NORMAL_LAYERS]
+    by_vertex = {}
+    per_vertex = True
+    unique = {}
+    indices = []
+    for face in bm.faces:
+        for loop in face.loops:
+            normal = normal_transform @ Vector(tuple(loop[layer] for layer in layers))
+            if not normal.length_squared:
+                normal = face.normal
+            if not normal.length_squared:
+                normal = Vector((0, 0, 1))
+            key = " ".join(_format_float(value, 6) for value in normal.normalized())
+            vertex = loop.vert.index
+            if by_vertex.setdefault(vertex, key) != key:
+                per_vertex = False
+            indices.append(unique.setdefault(key, len(unique)))
+        indices.append(-1)
+    if not indices:
+        return
+    if per_vertex:
+        values = [by_vertex.get(vertex.index, "0 0 1") for vertex in bm.verts]
+    else:
+        values = unique
+    fw("\tnormal Normal { vector [ ")
+    fw(" ".join(values))
+    fw(" ] }\n")
+    if not per_vertex:
+        fw("\tnormalIndex [ ")
+        fw(" ".join(map(str, indices)))
+        fw(" ]\n")
+
+
 def _write_indexed_face_set(
     fw,
     bm,
@@ -470,6 +566,8 @@ def _write_indexed_face_set(
     deduplicate_uvs,
     crease_angle,
     two_sided_faces=False,
+    coordinate_name=None,
+    normal_transform=None,
 ):
     """Write the reusable geometry portion of a VRML Shape node."""
     coordinate_decimals = _coordinate_decimal_places(bm, decimal_places)
@@ -481,7 +579,10 @@ def _write_indexed_face_set(
     if crease_angle > 0.0:
         angle_decimals = max(decimal_places, 6)
         fw(f"\tcreaseAngle {_format_float(crease_angle, angle_decimals)}\n")
-    fw("\tcoord Coordinate {\n")
+    if coordinate_name is None:
+        fw("\tcoord Coordinate {\n")
+    else:
+        fw(f"\tcoord DEF {coordinate_name} Coordinate {{\n")
     fw("\t\tpoint [ ")
     for vertex in bm.verts:
         fw(
@@ -493,6 +594,8 @@ def _write_indexed_face_set(
         )
     fw("]\n")
     fw("\t}\n")
+    if normal_transform is not None:
+        _write_corner_normals(fw, bm, normal_transform)
 
     if use_color:
         if color_type == "MATERIAL":
@@ -605,6 +708,1182 @@ def _indent_after_first_line(text, indent):
     if not lines:
         return text
     return lines[0] + "".join(indent + line for line in lines[1:])
+
+
+def _indent_block(text, indent):
+    """Indent every line in a generated VRML block."""
+    return "".join(indent + line for line in text.splitlines(keepends=True))
+
+
+def _animation_frames(frame_start, frame_end, frame_step):
+    """Return sampled scene frames, always including both range endpoints."""
+    if frame_step < 1:
+        raise ValueError("Animation frame step must be at least 1")
+    if frame_end <= frame_start:
+        return (frame_start,)
+    frames = list(range(frame_start, frame_end + 1, frame_step))
+    if frames[-1] != frame_end:
+        frames.append(frame_end)
+    return tuple(frames)
+
+
+def _matrix_translation(matrix):
+    """Return a matrix translation without depending on a concrete matrix type."""
+    return tuple(float(matrix[row][3]) for row in range(3))
+
+
+@contextmanager
+def _preserve_scene_frame(scene):
+    """Restore Blender's current frame after temporary animation sampling."""
+    original_frame = scene.frame_current
+    original_subframe = getattr(scene, "frame_subframe", 0.0)
+    try:
+        yield
+    finally:
+        scene.frame_set(original_frame, subframe=original_subframe)
+
+
+@contextmanager
+def _temporary_scene_frame(scene, frame):
+    """Evaluate an export at one frame and restore the user's timeline position."""
+    if frame is None:
+        yield
+        return
+    with _preserve_scene_frame(scene):
+        scene.frame_set(frame)
+        yield
+
+
+def _quaternion_dot(first, second):
+    """Return the dot product of two quaternion-like four-value sequences."""
+    return sum(float(a) * float(b) for a, b in zip(first, second))
+
+
+def _quaternion_axis_angle(rotation):
+    """Return a stable VRML axis-angle tuple for a Blender quaternion."""
+    axis, angle = rotation.to_axis_angle()
+    if abs(angle) < 1.0e-10:
+        return (0.0, 0.0, 1.0, 0.0)
+    return tuple(float(component) for component in axis) + (float(angle),)
+
+
+def _sample_transform_animations(
+    scene,
+    mesh_objects,
+    global_matrix,
+    frame_start,
+    frame_end,
+    frame_step,
+):
+    """Sample changing exported world locations, rotations, and positive scales."""
+    frames = _animation_frames(frame_start, frame_end, frame_step)
+    if len(frames) < 2:
+        return frames, []
+
+    position_samples = [[] for _obj in mesh_objects]
+    rotation_samples = [[] for _obj in mesh_objects]
+    scale_samples = [[] for _obj in mesh_objects]
+    with _preserve_scene_frame(scene):
+        for frame in frames:
+            scene.frame_set(frame)
+            for index, obj in enumerate(mesh_objects):
+                export_matrix = global_matrix @ obj.matrix_world
+                position_samples[index].append(_matrix_translation(export_matrix))
+                _translation, rotation, scale = export_matrix.decompose()
+                rotation.normalize()
+                rotation_samples[index].append(rotation)
+                scale_samples[index].append(tuple(float(value) for value in scale))
+
+    duration = float(frame_end - frame_start)
+    fractions = tuple((frame - frame_start) / duration for frame in frames)
+    animations = []
+    for obj, positions, rotations, scales in zip(
+        mesh_objects,
+        position_samples,
+        rotation_samples,
+        scale_samples,
+    ):
+        start_position = positions[0]
+        translation_deltas = tuple(
+            tuple(position[axis] - start_position[axis] for axis in range(3))
+            for position in positions
+        )
+        has_translation = any(
+            abs(component) > 1.0e-9
+            for delta in translation_deltas[1:]
+            for component in delta
+        )
+
+        start_rotation = rotations[0]
+        has_rotation = any(
+            1.0 - abs(_quaternion_dot(start_rotation, rotation)) > 1.0e-10
+            for rotation in rotations[1:]
+        )
+
+        start_scale = scales[0]
+        scale_supported = all(
+            component > 1.0e-9
+            for scale in scales
+            for component in scale
+        )
+        if scale_supported:
+            scale_ratios = tuple(
+                tuple(scale[axis] / start_scale[axis] for axis in range(3))
+                for scale in scales
+            )
+            has_scale = any(
+                abs(component - 1.0) > 1.0e-6
+                for ratio in scale_ratios[1:]
+                for component in ratio
+            )
+        else:
+            scale_ratios = tuple((1.0, 1.0, 1.0) for _scale in scales)
+            has_scale = False
+
+        if not has_translation and not has_rotation and not has_scale:
+            continue
+
+        rotation_deltas = []
+        previous_delta = None
+        for rotation in rotations:
+            delta = rotation @ start_rotation.conjugated()
+            delta.normalize()
+            if previous_delta is not None:
+                delta.make_compatible(previous_delta)
+            rotation_deltas.append(_quaternion_axis_angle(delta))
+            previous_delta = delta
+
+        index = len(animations) + 1
+        animations.append(
+            {
+                "object": obj,
+                "transform_name": f"AnimatedTransform_{index}",
+                "location_interpolator_name": f"LocationInterpolator_{index}",
+                "rotation_interpolator_name": f"RotationInterpolator_{index}",
+                "scale_interpolator_name": f"ScaleInterpolator_{index}",
+                "touch_name": f"AnimationTouch_{index}",
+                "fractions": fractions,
+                "center": start_position,
+                "translation_deltas": translation_deltas,
+                "rotation_deltas": tuple(rotation_deltas),
+                "scale_orientation": _quaternion_axis_angle(start_rotation),
+                "scale_ratios": scale_ratios,
+                "has_translation": has_translation,
+                "has_rotation": has_rotation,
+                "has_scale": has_scale,
+            }
+        )
+    return frames, animations
+
+
+def _object_needs_split_material_shapes(obj, use_color, color_type):
+    """Return whether full per-material settings require multiple Shapes."""
+    if not use_color or color_type != "MATERIAL":
+        return False
+    materials = [slot.material for slot in obj.material_slots]
+    if len(materials) < 2:
+        return False
+    settings = [_material_export_settings(material) for material in materials]
+    used_indices = {
+        min(max(int(polygon.material_index), 0), len(settings) - 1)
+        for polygon in obj.data.polygons
+    }
+    return any(len(settings[index]) > 1 for index in used_indices)
+
+
+def _evaluated_animation_points(obj, base_matrix, split_material_shapes=False):
+    """Return export-space points in the same Shape order as save_object."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    obj_eval = obj.evaluated_get(depsgraph)
+    mesh = obj_eval.to_mesh(
+        preserve_all_data_layers=True,
+        depsgraph=depsgraph,
+    )
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        crease_angle = _crease_angle_for_mesh(obj, bm, True)
+        _split_sharp_edges_for_crease_angle(bm, crease_angle)
+        _apply_baked_transform(bm, base_matrix)
+        bm.verts.index_update()
+        bm.faces.index_update()
+        if not split_material_shapes:
+            return {
+                0: tuple(
+                    tuple(float(value) for value in vertex.co[:3])
+                    for vertex in bm.verts
+                )
+            }
+
+        material_count = len(obj.material_slots)
+        points_by_index = {}
+        for material_index in sorted(
+            {_face_material_index(face, material_count) for face in bm.faces}
+        ):
+            subset = _material_bmesh_subset(bm, material_index, material_count)
+            try:
+                points_by_index[material_index] = tuple(
+                    tuple(float(value) for value in vertex.co[:3])
+                    for vertex in subset.verts
+                )
+            finally:
+                subset.free()
+        return points_by_index
+    finally:
+        bm.free()
+        obj_eval.to_mesh_clear()
+
+
+def _has_enabled_mesh_modifier(obj):
+    """Return whether an object has a modifier enabled for evaluation."""
+    return any(modifier.show_viewport for modifier in obj.modifiers)
+
+
+def _sample_coordinate_animations(
+    scene,
+    mesh_objects,
+    global_matrix,
+    frames,
+    use_mesh_modifiers,
+    use_color,
+    color_type,
+):
+    """Sample supported deformation when evaluated vertex counts stay fixed."""
+    if len(frames) < 2 or not use_mesh_modifiers:
+        return {}
+
+    candidates = [
+        (obj, _object_needs_split_material_shapes(obj, use_color, color_type))
+        for obj in mesh_objects
+        if (
+            getattr(obj.data, "shape_keys", None) is not None
+            or _has_enabled_mesh_modifier(obj)
+        )
+    ]
+    if not candidates:
+        return {}
+
+    samples = {id(obj): {} for obj, _split in candidates}
+    valid = {id(obj): True for obj, _split in candidates}
+    base_matrices = {}
+    with _preserve_scene_frame(scene):
+        scene.frame_set(frames[0])
+        for obj, _split in candidates:
+            base_matrices[id(obj)] = global_matrix @ obj.matrix_world.copy()
+
+        for frame in frames:
+            scene.frame_set(frame)
+            for obj, split_material_shapes in candidates:
+                object_id = id(obj)
+                if not valid[object_id]:
+                    continue
+                points_by_index = _evaluated_animation_points(
+                    obj,
+                    base_matrices[object_id],
+                    split_material_shapes,
+                )
+                object_samples = samples[object_id]
+                if not object_samples:
+                    object_samples.update(
+                        (material_index, [])
+                        for material_index in points_by_index
+                    )
+                if set(points_by_index) != set(object_samples) or any(
+                    len(points) != len(object_samples[material_index][0])
+                    for material_index, points in points_by_index.items()
+                    if object_samples[material_index]
+                ):
+                    valid[object_id] = False
+                    object_samples.clear()
+                    continue
+                for material_index, points in points_by_index.items():
+                    object_samples[material_index].append(points)
+
+    animations = {}
+    for obj, _split in candidates:
+        object_id = id(obj)
+        if not valid[object_id]:
+            continue
+        changing_shapes = {}
+        for material_index, point_frames in samples[object_id].items():
+            if len(point_frames) != len(frames):
+                continue
+            baseline = point_frames[0]
+            if any(
+                abs(value - baseline[vertex_index][axis]) > 1.0e-9
+                for points in point_frames[1:]
+                for vertex_index, point in enumerate(points)
+                for axis, value in enumerate(point)
+            ):
+                changing_shapes[material_index] = tuple(
+                    tuple(component for point in points for component in point)
+                    for points in point_frames
+                )
+        if changing_shapes:
+            animations[object_id] = changing_shapes
+    return animations
+
+
+def _sample_material_animations(
+    scene,
+    mesh_objects,
+    frames,
+    use_color,
+    color_type,
+):
+    """Sample changing fields for exported Material nodes by material slot."""
+    if len(frames) < 2 or not use_color or color_type != "MATERIAL":
+        return {}
+
+    candidates = []
+    for obj in mesh_objects:
+        materials = [slot.material for slot in obj.material_slots]
+        if not materials:
+            continue
+        used_indices = sorted(
+            {
+                min(max(int(polygon.material_index), 0), len(materials) - 1)
+                for polygon in obj.data.polygons
+            }
+        )
+        if len(materials) > 1 and not _object_needs_split_material_shapes(
+            obj,
+            use_color,
+            color_type,
+        ):
+            continue
+        used_materials = [
+            (index, materials[index])
+            for index in used_indices
+            if materials[index] is not None
+        ]
+        if used_materials:
+            candidates.append((obj, used_materials))
+    if not candidates:
+        return {}
+
+    samples = {
+        id(obj): {
+            material_index: {field: [] for field in _VRML2_MATERIAL_DEFAULTS}
+            for material_index, _material in used_materials
+        }
+        for obj, used_materials in candidates
+    }
+    with _preserve_scene_frame(scene):
+        for frame in frames:
+            scene.frame_set(frame)
+            for obj, used_materials in candidates:
+                for material_index, material in used_materials:
+                    settings = _material_export_settings(material)
+                    for field, value in settings.items():
+                        samples[id(obj)][material_index][field].append(value)
+
+    animations = {}
+    for obj, used_materials in candidates:
+        changing_materials = {}
+        for material_index, _material in used_materials:
+            changing_fields = {}
+            material_samples = samples[id(obj)][material_index]
+            for field, values in material_samples.items():
+                if len(values) != len(frames):
+                    continue
+                baseline = values[0]
+                if isinstance(baseline, tuple):
+                    changed = any(
+                        abs(component - baseline[axis]) > 1.0e-9
+                        for value in values[1:]
+                        for axis, component in enumerate(value)
+                    )
+                else:
+                    changed = any(
+                        abs(value - baseline) > 1.0e-9
+                        for value in values[1:]
+                    )
+                if changed:
+                    changing_fields[field] = tuple(values)
+            if changing_fields:
+                changing_materials[material_index] = changing_fields
+        if changing_materials:
+            animations[id(obj)] = changing_materials
+    return animations
+
+
+def _sample_visibility_animations(scene, mesh_objects, frames):
+    """Sample Blender render visibility as discrete visible/hidden states."""
+    if len(frames) < 2:
+        return {}
+
+    samples = {id(obj): [] for obj in mesh_objects}
+    with _preserve_scene_frame(scene):
+        for frame in frames:
+            scene.frame_set(frame)
+            for obj in mesh_objects:
+                samples[id(obj)].append(not bool(obj.hide_render))
+
+    return {
+        object_id: tuple(values)
+        for object_id, values in samples.items()
+        if any(value != values[0] for value in values[1:])
+    }
+
+
+def _sample_animation_range(scene, objects, matrix, start, end, step,
+                            use_modifiers, use_color, color_type):
+    """Sample a group with the same endpoints. All channels use local time."""
+    frames, animations = _sample_transform_animations(scene, objects, matrix, start, end, step)
+    if len(frames) < 2:
+        return animations
+    fractions = tuple((frame - start) / (end - start) for frame in frames)
+    by_id = {id(a["object"]): a for a in animations}
+    coordinates = _sample_coordinate_animations(
+        scene, objects, matrix, frames, use_modifiers, use_color, color_type
+    )
+    materials = _sample_material_animations(scene, objects, frames, use_color, color_type)
+    visibility = _sample_visibility_animations(scene, objects, frames)
+    for samples, flag, field in (
+        (coordinates, "has_coordinates", "coordinate_values_by_index"),
+        (materials, "has_material", "material_channels_by_index"),
+        (visibility, "has_visibility", "visibility_values"),
+    ):
+        for obj in objects:
+            key = id(obj)
+            if key not in samples:
+                continue
+            if key not in by_id:
+                by_id[key] = _empty_object_animation(obj, fractions, frames)
+                animations.append(by_id[key])
+            by_id[key][flag] = True
+            by_id[key][field] = samples[key]
+    return animations
+
+
+def _empty_object_animation(obj, fractions, frames):
+    """Create a neutral animation record for non-transform animation channels."""
+    return {
+        "object": obj,
+        "fractions": fractions,
+        "center": (0.0, 0.0, 0.0),
+        "translation_deltas": tuple((0.0, 0.0, 0.0) for _frame in frames),
+        "rotation_deltas": tuple((0.0, 0.0, 1.0, 0.0) for _frame in frames),
+        "scale_orientation": (0.0, 0.0, 1.0, 0.0),
+        "scale_ratios": tuple((1.0, 1.0, 1.0) for _frame in frames),
+        "has_translation": False,
+        "has_rotation": False,
+        "has_scale": False,
+    }
+
+
+def _animation_decimal_places(deltas, requested, maximum=9):
+    """Retain enough precision that sampled numeric changes do not disappear."""
+    component_count = len(deltas[0]) if deltas else 0
+    for decimals in range(requested, maximum + 1):
+        formatted = [
+            tuple(_format_float(component, decimals) for component in delta)
+            for delta in deltas
+        ]
+        collapsed_change = any(
+            any(
+                abs(current[axis] - previous[axis]) > 1.0e-9
+                for axis in range(component_count)
+            )
+            and formatted[index] == formatted[index - 1]
+            for index, (previous, current) in enumerate(
+                zip(deltas, deltas[1:]),
+                start=1,
+            )
+        )
+        if not collapsed_change:
+            return decimals
+    return maximum
+
+
+def _axis_angle_quaternion(rotation):
+    """Convert an axis-angle tuple to a normalized quaternion tuple."""
+    x, y, z, angle = (float(value) for value in rotation)
+    magnitude = math.sqrt(x * x + y * y + z * z)
+    if magnitude <= 1.0e-12 or abs(angle) <= 1.0e-12:
+        return (1.0, 0.0, 0.0, 0.0)
+    half_angle = angle * 0.5
+    sine = math.sin(half_angle) / magnitude
+    return (
+        math.cos(half_angle),
+        x * sine,
+        y * sine,
+        z * sine,
+    )
+
+
+def _orientations_differ(first, second, tolerance=1.0e-10):
+    """Return whether two axis-angle values represent different orientations."""
+    first_quaternion = _axis_angle_quaternion(first)
+    second_quaternion = _axis_angle_quaternion(second)
+    return (
+        1.0 - abs(_quaternion_dot(first_quaternion, second_quaternion))
+        > tolerance
+    )
+
+
+def _rotation_animation_decimal_places(rotations, requested, maximum=9):
+    """Retain enough precision that sampled orientation changes remain visible."""
+    for decimals in range(requested, maximum + 1):
+        rounded = [
+            tuple(
+                float(_format_float(component, decimals))
+                for component in rotation
+            )
+            for rotation in rotations
+        ]
+        collapsed_change = any(
+            _orientations_differ(previous, current)
+            and not _orientations_differ(
+                rounded[index - 1],
+                rounded[index],
+            )
+            for index, (previous, current) in enumerate(
+                zip(rotations, rotations[1:]),
+                start=1,
+            )
+        )
+        if not collapsed_change:
+            return decimals
+    return maximum
+
+
+def _scale_animation_decimal_places(scales, requested, maximum=9):
+    """Keep animated positive scale values non-zero and visibly distinct."""
+    for decimals in range(requested, maximum + 1):
+        formatted = [
+            tuple(_format_float(component, decimals) for component in scale)
+            for scale in scales
+        ]
+        if any("0" in scale for scale in formatted):
+            continue
+        collapsed_change = any(
+            any(
+                abs(current[axis] - previous[axis]) > 1.0e-9
+                for axis in range(3)
+            )
+            and formatted[index] == formatted[index - 1]
+            for index, (previous, current) in enumerate(
+                zip(scales, scales[1:]),
+                start=1,
+            )
+        )
+        if not collapsed_change:
+            return decimals
+    return maximum
+
+
+def _coordinate_animation_decimal_places(point_frames, requested, maximum=9):
+    """Keep every genuinely changing animated coordinate from rounding away."""
+    for decimals in range(requested, maximum + 1):
+        unit = 10 ** -decimals
+        collapsed_change = any(
+            1.0e-9 < abs(b - a) <= unit and _format_float(a, decimals) == _format_float(b, decimals)
+            for previous, current in zip(point_frames, point_frames[1:])
+            for a, b in zip(previous, current)
+        )
+        if not collapsed_change:
+            return decimals
+    return maximum
+
+
+def _units(value, decimals):
+    """Integer units of the printed decimal, avoiding approximate slope comparisons."""
+    return int(f"{value:.{decimals}f}".replace(".", ""))
+
+
+def _exact_keys(times, rows, holds_only=False):
+    """Keep direction/speed changes. Stream large coordinate rows three at a time."""
+    if len(times) < 3 or any(a >= b for a, b in zip(times, times[1:])):
+        return range(len(times))
+    rows = iter(rows)
+    a, b = next(rows), next(rows)
+    keep = [0]
+    for i, c in enumerate(rows, 1):
+        if holds_only:
+            redundant = a == b == c
+        else:
+            left, right = times[i] - times[i - 1], times[i + 1] - times[i]
+            redundant = all((y - x) * right == (z - y) * left for x, y, z in zip(a, b, c))
+        if not redundant:
+            keep.append(i)
+        a, b = b, c
+    keep.append(len(times) - 1)
+    return keep
+
+
+def _mesh_keys(times, channels, precision, mode):
+    """Choose common frames for every material so a shared seam stays together."""
+    if mode == "OFF" or len(times) < 3 or not channels:
+        return range(len(times))
+    if any(a >= b for a, b in zip(times, times[1:])):
+        return range(len(times))
+    if mode == "EXACT":
+        return _exact_keys(times, (
+            tuple(_units(v, precision[slot]) for slot, values in channels.items() for v in values[i])
+            for i in range(len(times))
+        ))
+
+    # Compare against the actual WRL samples, including coordinate and time rounding.
+    frames = [
+        array("d", (round(v, precision[slot]) for slot, values in channels.items() for v in values[i]))
+        for i in range(len(times))
+    ]
+    first = frames[0]
+    if not first:
+        return range(len(times))
+    size = max(max(first[axis::3]) - min(first[axis::3]) for axis in range(3))
+    # Cap the tolerance for tiny movements on a much larger object.
+    motion = max(abs(x - y) for row in frames for x, y in zip(row, first))
+    limit = min(size * (0.0025 if mode == "BALANCED" else 0.005), motion * 0.01)
+    keep = {0, len(times) - 1}
+    for i in range(1, len(times) - 1):
+        if (frames[i - 1] == frames[i]) != (frames[i] == frames[i + 1]):
+            keep.add(i)  # Both ends of every pause.
+    anchors = sorted(keep)
+    pending = list(zip(anchors, anchors[1:]))
+    while pending:
+        lo, hi = pending.pop()
+        if hi - lo < 2:
+            continue
+        start, end = frames[lo], frames[hi]
+        worst, split = limit * limit, None
+        for i in range(lo + 1, hi):
+            weight = (times[i] - times[lo]) / (times[hi] - times[lo])
+            row = frames[i]
+            for j in range(0, len(row), 3):
+                dx = row[j] - (start[j] + weight * (end[j] - start[j]))
+                dy = row[j + 1] - (start[j + 1] + weight * (end[j + 1] - start[j + 1]))
+                dz = row[j + 2] - (start[j + 2] + weight * (end[j + 2] - start[j + 2]))
+                error = dx * dx + dy * dy + dz * dz
+                if error > worst:
+                    worst, split = error, i
+        if split is not None:
+            # Avoid quadratic rescanning of long, alternating tracks. Both
+            # halves are checked again, so the same error bound still holds.
+            if hi - lo > 64 and min(split - lo, hi - split) < (hi - lo) // 8:
+                split = (lo + hi) // 2
+            keep.add(split)
+            pending.extend(((lo, split), (split, hi)))
+    return sorted(keep)
+
+
+@contextmanager
+def _control_at_start(scene, obj, depsgraph):
+    """Check button and binding geometry at its exported pose."""
+    start = None
+    if scene is not None and getattr(obj, "vrml_custom_frame_range", False):
+        start = obj.vrml_frame_start
+    with _temporary_scene_frame(scene, start):
+        yield obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+
+
+def _animation_sensors(scene, animations, mesh_objects, clicks, loop, use_mesh_modifiers):
+    """Share one TouchSensor per clickable mesh, even for several actions."""
+    sensors = clicks.copy()
+    buttons = set()
+    visibility = {
+        a["object"]: a["visibility_values"] for a in animations if a.get("has_visibility")
+    }
+    for animation in animations:
+        if animation.get("trigger") == "SCRIPT":
+            continue
+        obj = animation["object"]
+        button = getattr(obj, "vrml_animation_button", None)
+        if button is not None:
+            buttons.add(button)
+        trigger = getattr(obj, "vrml_animation_trigger", "CLICK")
+        if trigger == "LOOP":
+            if button is not None:
+                raise ValueError(f"{obj.name}: clear Animation Button to use Loop")
+            animation["trigger"] = "LOOP"
+            continue
+        if trigger in {"HOVER", "HOVER_TOGGLE"}:
+            target = button if button is not None else obj
+            if not all(visibility.get(target, ())):
+                raise ValueError(
+                    f"{target.name} disappears during playback. Choose a visible Animation Button "
+                    "as the hover target"
+                )
+            animation["trigger"] = trigger
+        elif trigger == "TOGGLE":
+            visible = animation.get("visibility_values", (True,))
+            if button is None and not (visible[0] and visible[-1]):
+                raise ValueError(
+                    f"{obj.name} is hidden at one end of its animation. "
+                    "Choose a visible Animation Button so you can click it both ways"
+                )
+            animation["trigger"] = "TOGGLE"
+        elif button is not None:
+            animation["trigger"] = "BUTTON"
+        elif loop:
+            continue
+        animation["touch_name"] = sensors.setdefault(
+            button if button is not None else obj, animation["touch_name"]
+        )
+    if buttons:
+        exported = set(mesh_objects)
+        depsgraph = bpy.context.evaluated_depsgraph_get() if use_mesh_modifiers else None
+        for button in buttons:
+            if button not in exported:
+                raise ValueError(f"Include Animation Button '{button.name}' in your export")
+            with _control_at_start(scene, button, depsgraph) as mesh:
+                if not mesh.data.polygons:
+                    raise ValueError(f"Animation Button '{button.name}' needs mesh faces")
+    return sensors
+
+
+def _write_delay(fw, clock_name, delay, scripted=False):
+    """Return the SFTime input for this clock, optionally via a one-shot wait."""
+    if not delay:
+        return f"{clock_name}.set_startTime"
+    gate = clock_name + "Delay"
+    timer = clock_name + "Wait"
+    fw(f"DEF {timer} TimeSensor {{ cycleInterval {delay:.9g} loop FALSE startTime -1 }}\n")
+    fw(f"DEF {gate} Script {{\n")
+    fw("\teventIn SFTime request\n\teventIn SFBool waitingChanged\n")
+    fw("\teventIn SFBool playingChanged\n")
+    fw("\teventOut SFTime waitFrom\n\teventOut SFTime beginMotion\n")
+    fw("\tfield SFBool pending FALSE\n\tfield SFBool playing FALSE\n")
+    # A wait is separate from playback: the last pose is held, not reset,
+    # and a repeating animation never includes the wait in its cycle.
+    script = (
+        "javascript:function request(t) { "
+        "if (!pending && !playing) { pending = true; waitFrom = t; } } "
+        "function waitingChanged(active, t) { "
+        "if (!active && pending) { pending = false; beginMotion = t; } } "
+        "function playingChanged(active) { playing = active; }"
+    )
+    if scripted:
+        fw("\teventIn SFTime cancel\n\teventOut SFTime cancelWait\n")
+        script += " function cancel(t) { if (pending) { pending = false; cancelWait = t; } }"
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {gate}.waitFrom TO {timer}.set_startTime\n")
+    fw(f"ROUTE {timer}.isActive TO {gate}.waitingChanged\n")
+    fw(f"ROUTE {gate}.beginMotion TO {clock_name}.set_startTime\n")
+    fw(f"ROUTE {clock_name}.isActive TO {gate}.playingChanged\n")
+    if scripted:
+        fw(f"ROUTE {gate}.cancelWait TO {timer}.set_stopTime\n")
+    return f"{gate}.request"
+
+
+def _write_toggle(fw, clock_name, touch_name, index, start_input):
+    """Reverse progress, not the key arrays. Only a completed run flips direction."""
+    name = f"AnimationToggle_{index}"
+    # The TimeSensor ignores start requests while active. Don't count clicks
+    # here: an extra click mid-motion must not change the next direction.
+    script = (
+        "javascript:function tick(f) { "
+        "if (finished && f >= 1) return; "
+        "fraction_changed = backwards ? 1 - f : f; "
+        "finished = f >= 1; "
+        "if (finished) backwards = !backwards; }"
+    )
+    fw(f"DEF {name} Script {{\n")
+    fw("\teventIn SFFloat tick\n")
+    fw("\teventOut SFFloat fraction_changed\n")
+    fw("\tfield SFBool backwards FALSE\n")
+    fw("\tfield SFBool finished FALSE\n")
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {touch_name}.touchTime TO {start_input}\n")
+    fw(f"ROUTE {clock_name}.fraction_changed TO {name}.tick\n")
+    return name
+
+
+def _write_hover(fw, clock_name, sensor, index, duration, reversible, start_input, delay):
+    """Use the pointer event time to start a clock, with optional mid-run reversal."""
+    name = f"AnimationHover_{index}"
+    fw(f"DEF {name} Script {{\n")
+    fw("\teventIn SFBool over\n")
+    fw("\teventOut SFTime beginMotion\n")
+    if reversible:
+        fw("\teventIn SFTime tick\n")
+        fw("\teventOut SFTime endMotion\n")
+        fw("\teventOut SFFloat fraction_changed\n")
+        fw("\tfield SFBool inside FALSE\n")
+        fw("\tfield SFBool running FALSE\n")
+        fw("\tfield SFTime changedAt 0\n")
+        fw("\tfield SFFloat origin 0\n")
+        # Measure from the last pointer change, not the last viewer tick.
+        # An exit between ticks therefore retraces only the distance covered.
+        # A brief pass over the target must not open it after the pointer
+        # has left. Only wait when entering from the fully closed position.
+        start = f"(value && origin == 0 ? t + {delay:.9g} : t)" if delay else "t"
+        script = (
+            "javascript:function sample(t) { "
+            f"var delta = Math.max(0, t - changedAt) * {1.0 / duration:.12g}; "
+            "return inside ? Math.min(1, origin + delta) : Math.max(0, origin - delta); } "
+            "function over(value, t) { "
+            "if (inside == value) return; "
+            "if (running) origin = sample(t); "
+            f"inside = value; changedAt = {start}; fraction_changed = origin; "
+            "if (!running) { running = true; beginMotion = t; } } "
+            "function tick(t) { "
+            "if (!running || t <= changedAt) return; "
+            "var p = sample(t); fraction_changed = p; "
+            "if (inside ? p >= 1 : p <= 0) { "
+            "origin = p; running = false; endMotion = t; } }"
+        )
+    else:
+        script = "javascript:function over(value, t) { if (value) beginMotion = t; }"
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {sensor}.isOver TO {name}.over\n")
+    fw(f"ROUTE {name}.beginMotion TO {start_input}\n")
+    if reversible:
+        fw(f"ROUTE {clock_name}.time TO {name}.tick\n")
+        fw(f"ROUTE {name}.endMotion TO {clock_name}.set_stopTime\n")
+        return name
+    return clock_name
+
+
+def _write_transform_animations(
+    fw,
+    animations,
+    cycle_interval,
+    loop,
+    decimal_places,
+    play_together=False,
+    start_automatically=False,
+    optimization="OFF",
+):
+    """Write looping, shared-click, or independent animation clocks."""
+    if not animations:
+        return
+
+    timing_decimals = max(decimal_places, 6)
+    fw("\n# Transform animation\n")
+    # Explicit buttons and game events always have their own stopped clocks.
+    has_default = any(not a.get("trigger") for a in animations)
+    delayed_loop = any(
+        a.get("start_delay") and (a.get("trigger") == "LOOP" or (loop and not a.get("trigger")))
+        for a in animations
+    )
+    if delayed_loop or (has_default and start_automatically and not loop):
+        # Use actual viewer entry time for one-shots and delayed loops.
+        fw("DEF AnimationOnLoad ProximitySensor {\n")
+        fw("\tsize 1000000000 1000000000 1000000000\n")
+        fw("}\n")
+    # One synchronized click triggers all timing groups. Share a clock only
+    # when both the duration and wait match.
+    shared_clocks = {}
+    if loop or play_together:
+        for animation in animations:
+            if not animation.get("trigger"):
+                timing = (animation.get("cycle_interval", cycle_interval), animation.get("start_delay", 0))
+                if timing not in shared_clocks:
+                    suffix = f"Group_{len(shared_clocks) + 1}" if shared_clocks else ""
+                    shared_clocks[timing] = "AnimationClock" + suffix
+    shared_inputs = []
+    for (interval, delay), name in shared_clocks.items():
+        fw(f"DEF {name} TimeSensor {{\n")
+        fw(f"\tcycleInterval {_format_float(interval, timing_decimals)}\n")
+        fw(f"\tloop {'TRUE' if loop else 'FALSE'}\n")
+        if not loop:
+            fw("\tstartTime -1\n")
+        elif delay:
+            fw("\tstartTime 0\n\tstopTime 1\n")
+        fw("}\n")
+        start_input = _write_delay(fw, name, delay)
+        shared_inputs.append(start_input)
+        if (start_automatically and not loop) or (loop and delay):
+            fw(f"ROUTE AnimationOnLoad.enterTime TO {start_input}\n")
+
+    progress_by_control = {}
+    for animation_index, animation in enumerate(animations, start=1):
+        trigger = animation.get("trigger")
+        interval = animation.get("cycle_interval", cycle_interval)
+        delay = animation.get("start_delay", 0)
+        control = (
+            (animation["touch_name"], trigger, interval, delay)
+            if trigger in {"TOGGLE", "HOVER", "HOVER_TOGGLE"} else None
+        )
+        shared_clock = (loop or play_together) and not trigger
+        clock_name = (
+            shared_clocks[interval, delay]
+            if shared_clock
+            else animation.get("clock_name", f"AnimationClock_{animation_index}")
+        )
+        progress_source = clock_name
+        if control in progress_by_control:
+            # One button can drive several parts or have distinct click and hover actions.
+            progress_source = progress_by_control[control]
+        elif not shared_clock:
+            fw(f"\nDEF {clock_name} TimeSensor {{\n")
+            fw(
+                "\tcycleInterval %s\n"
+                % _format_float(interval, timing_decimals)
+            )
+            if trigger == "LOOP" and not delay:
+                fw("\tloop TRUE\n")
+            elif trigger in {"HOVER_TOGGLE", "LOOP"}:
+                # Expired on load until the pointer or startup delay triggers it.
+                fw("\tloop TRUE\n\tstartTime 0\n\tstopTime 1\n")
+            else:
+                fw("\tloop FALSE\n\tstartTime -1\n")
+            fw("}\n")
+            start_input = _write_delay(
+                fw, clock_name, 0 if trigger == "HOVER_TOGGLE" else delay, trigger == "SCRIPT"
+            )
+            if control:
+                sensor = animation["touch_name"]
+                if trigger == "TOGGLE":
+                    progress_source = _write_toggle(fw, clock_name, sensor, animation_index, start_input)
+                else:
+                    progress_source = _write_hover(
+                        fw, clock_name, sensor, animation_index, interval, trigger == "HOVER_TOGGLE",
+                        start_input, delay,
+                    )
+                progress_by_control[control] = progress_source
+            elif (start_automatically and not trigger) or (trigger == "LOOP" and delay):
+                fw(f"ROUTE AnimationOnLoad.enterTime TO {start_input}\n")
+
+        fractions = animation["fractions"]
+        times = fractions if optimization == "OFF" else [_units(f, timing_decimals) for f in fractions]
+
+        def write_keys(values, decimals, holds_only=False, indices=None):
+            if indices is None:
+                indices = range(len(times))
+                if optimization != "OFF":
+                    rows = (tuple(_units(v, decimals) for v in row) for row in values)
+                    indices = _exact_keys(times, rows, holds_only)
+            fw("\tkey [ ")
+            for i in indices:
+                fw(f"{_format_float(fractions[i], timing_decimals)} ")
+            fw("]\n")
+            return indices
+
+        if animation["has_translation"]:
+            value_decimals = _animation_decimal_places(
+                animation["translation_deltas"],
+                decimal_places,
+            )
+            fw(
+                f"\nDEF {animation['location_interpolator_name']} "
+                "PositionInterpolator {\n"
+            )
+            indices = write_keys(animation["translation_deltas"], value_decimals)
+            fw("\tkeyValue [ ")
+            for i in indices:
+                delta = animation["translation_deltas"][i]
+                fw(
+                    "%s %s %s "
+                    % tuple(
+                        _format_float(component, value_decimals)
+                        for component in delta
+                    )
+                )
+            fw("]\n")
+            fw("}\n")
+            fw(
+                f"ROUTE {progress_source}.fraction_changed TO "
+                f"{animation['location_interpolator_name']}.set_fraction\n"
+            )
+            fw(
+                f"ROUTE {animation['location_interpolator_name']}.value_changed TO "
+                f"{animation['transform_name']}.set_translation\n"
+            )
+
+        if animation["has_rotation"]:
+            rotation_decimals = _rotation_animation_decimal_places(
+                animation["rotation_deltas"],
+                decimal_places,
+            )
+            fw(
+                f"\nDEF {animation['rotation_interpolator_name']} "
+                "OrientationInterpolator {\n"
+            )
+            indices = write_keys(animation["rotation_deltas"], rotation_decimals, holds_only=True)
+            fw("\tkeyValue [ ")
+            for i in indices:
+                rotation = animation["rotation_deltas"][i]
+                fw(
+                    "%s %s %s %s "
+                    % tuple(
+                        _format_float(component, rotation_decimals)
+                        for component in rotation
+                    )
+                )
+            fw("]\n")
+            fw("}\n")
+            fw(
+                f"ROUTE {progress_source}.fraction_changed TO "
+                f"{animation['rotation_interpolator_name']}.set_fraction\n"
+            )
+            fw(
+                f"ROUTE {animation['rotation_interpolator_name']}.value_changed TO "
+                f"{animation['transform_name']}.set_rotation\n"
+            )
+
+        if animation["has_scale"]:
+            scale_decimals = _scale_animation_decimal_places(
+                animation["scale_ratios"],
+                decimal_places,
+            )
+            fw(
+                f"\nDEF {animation['scale_interpolator_name']} "
+                "PositionInterpolator {\n"
+            )
+            indices = write_keys(animation["scale_ratios"], scale_decimals)
+            fw("\tkeyValue [ ")
+            for i in indices:
+                scale = animation["scale_ratios"][i]
+                fw(
+                    "%s %s %s "
+                    % tuple(
+                        _format_float(component, scale_decimals)
+                        for component in scale
+                    )
+                )
+            fw("]\n")
+            fw("}\n")
+            fw(
+                f"ROUTE {progress_source}.fraction_changed TO "
+                f"{animation['scale_interpolator_name']}.set_fraction\n"
+            )
+            fw(
+                f"ROUTE {animation['scale_interpolator_name']}.value_changed TO "
+                f"{animation['transform_name']}.set_scale\n"
+            )
+
+        coordinate_channels = animation.get("coordinate_values_by_index")
+        if coordinate_channels is None and animation.get("has_coordinates", False):
+            coordinate_channels = {0: animation["coordinate_values"]}
+        precision = {
+            slot: _coordinate_animation_decimal_places(values, decimal_places)
+            for slot, values in (coordinate_channels or {}).items()
+        }
+        mesh_indices = _mesh_keys(times, coordinate_channels, precision, optimization)
+        for material_index, coordinate_values in (coordinate_channels or {}).items():
+            coordinate_name = animation.get("coordinate_names", {}).get(
+                material_index,
+                animation.get("coordinate_name"),
+            )
+            interpolator_name = animation.get(
+                "coordinate_interpolator_names", {}
+            ).get(material_index, animation.get("coordinate_interpolator_name"))
+            coordinate_decimals = precision[material_index]
+            fw(
+                f"\nDEF {interpolator_name} "
+                "CoordinateInterpolator {\n"
+            )
+            write_keys(coordinate_values, coordinate_decimals, indices=mesh_indices)
+            fw("\tkeyValue [ ")
+            for i in mesh_indices:
+                for component in coordinate_values[i]:
+                    fw(f"{_format_float(component, coordinate_decimals)} ")
+            fw("]\n")
+            fw("}\n")
+            fw(
+                f"ROUTE {progress_source}.fraction_changed TO "
+                f"{interpolator_name}.set_fraction\n"
+            )
+            fw(
+                f"ROUTE {interpolator_name}.value_changed TO "
+                f"{coordinate_name}.set_point\n"
+            )
+
+        for material_index, channels in animation.get(
+            "material_channels_by_index",
+            {},
+        ).items():
+            material_name = animation["material_names"][material_index]
+            interpolator_names = animation["material_interpolator_names"][material_index]
+            for field, _label, vrml_field in _VRML2_ANIMATED_COLOR_FIELDS:
+                values = channels.get(field)
+                if values is None:
+                    continue
+                color_decimals = _animation_decimal_places(values, decimal_places)
+                interpolator_name = interpolator_names[field]
+                fw(f"\nDEF {interpolator_name} ColorInterpolator {{\n")
+                indices = write_keys(values, color_decimals, holds_only=True)
+                fw("\tkeyValue [ ")
+                for i in indices:
+                    color = values[i]
+                    fw(
+                        "%s %s %s "
+                        % tuple(
+                            _format_float(component, color_decimals)
+                            for component in color
+                        )
+                    )
+                fw("]\n")
+                fw("}\n")
+                fw(
+                    f"ROUTE {progress_source}.fraction_changed TO "
+                    f"{interpolator_name}.set_fraction\n"
+                )
+                fw(
+                    f"ROUTE {interpolator_name}.value_changed TO "
+                    f"{material_name}.set_{vrml_field}\n"
+                )
+
+            for field, _label, vrml_field in _VRML2_ANIMATED_SCALAR_FIELDS:
+                values = channels.get(field)
+                if values is None:
+                    continue
+                scalar_frames = tuple((value,) for value in values)
+                value_decimals = _animation_decimal_places(
+                    scalar_frames,
+                    decimal_places,
+                )
+                interpolator_name = interpolator_names[field]
+                fw(f"\nDEF {interpolator_name} ScalarInterpolator {{\n")
+                indices = write_keys(scalar_frames, value_decimals)
+                fw("\tkeyValue [ ")
+                for i in indices:
+                    fw(f"{_format_float(values[i], value_decimals)} ")
+                fw("]\n")
+                fw("}\n")
+                fw(
+                    f"ROUTE {progress_source}.fraction_changed TO "
+                    f"{interpolator_name}.set_fraction\n"
+                )
+                fw(
+                    f"ROUTE {interpolator_name}.value_changed TO "
+                    f"{material_name}.set_{vrml_field}\n"
+                )
+
+        if animation.get("has_visibility", False):
+            fw(f"\nDEF {animation['visibility_script_name']} Script {{\n")
+            fw("\teventIn SFFloat set_fraction\n")
+            fw("\teventOut SFInt32 choice_changed\n")
+            fw("\tfield MFFloat key [ ")
+            visible = animation["visibility_values"]
+            indices = [
+                i for i in range(len(times)) if optimization == "OFF"
+                or i in (0, len(times) - 1) or visible[i] != visible[i - 1]
+            ]
+            for i in indices:
+                fw(f"{_format_float(fractions[i], timing_decimals)} ")
+            fw("]\n")
+            fw("\tfield MFInt32 keyValue [ ")
+            for i in indices:
+                fw("0 " if visible[i] else "-1 ")
+            fw("]\n")
+            script = (
+                "javascript:function set_fraction(value) { "
+                "var selected = keyValue[0]; "
+                "for (var i = 1; i < key.length; i++) { "
+                "if (value < key[i]) break; selected = keyValue[i]; } "
+                "choice_changed = selected; }"
+            )
+            fw(f"\turl [ {_vrml_quote(script)} ]\n")
+            fw("}\n")
+            fw(
+                f"ROUTE {progress_source}.fraction_changed TO "
+                f"{animation['visibility_script_name']}.set_fraction\n"
+            )
+            fw(
+                f"ROUTE {animation['visibility_script_name']}.choice_changed TO "
+                f"{animation['visibility_switch_name']}.set_whichChoice\n"
+            )
+
+        if trigger == "BUTTON" or (not loop and not trigger):
+            targets = shared_inputs if shared_clock else (start_input,)
+            for target in targets:
+                fw(f"ROUTE {animation['touch_name']}.touchTime TO {target}\n")
 
 
 def _decompose_vrml_transform(matrix):
@@ -796,10 +2075,17 @@ def _mesh_data_identity(obj):
     return as_pointer() if as_pointer is not None else id(mesh)
 
 
-def _write_material_node(fw, settings, indent, decimal_places):
+def _write_material_node(
+    fw,
+    settings,
+    indent,
+    decimal_places,
+    material_name=None,
+):
     """Write one VRML Material node from normalized export settings."""
     material_decimals = min(decimal_places, 4)
-    fw(f"{indent}material Material {{\n")
+    material_def = f"DEF {material_name} " if material_name else ""
+    fw(f"{indent}material {material_def}Material {{\n")
     for field, vrml_name in (
         ("diffuse_color", "diffuseColor"),
         ("emissive_color", "emissiveColor"),
@@ -845,6 +2131,9 @@ def save_bmesh(
     crease_angle=0.0,
     material_settings=None,
     two_sided_faces=False,
+    coordinate_name=None,
+    material_name=None,
+    normal_transform=None,
 ):
     """Write one triangulated BMesh as a VRML Shape node."""
     base_src = os.path.dirname(bpy.data.filepath) or os.getcwd()
@@ -867,7 +2156,13 @@ def save_bmesh(
             if material_settings
             else {"diffuse_color": tuple(material_colors[0])}
         )
-        _write_material_node(fw, settings, f"{indent}\t\t", decimal_places)
+        _write_material_node(
+            fw,
+            settings,
+            f"{indent}\t\t",
+            decimal_places,
+            material_name,
+        )
     else:
         # A Shape whose Appearance has no material field is unlit, and an RGB
         # texture is then drawn flat at full brightness instead of being shaded
@@ -927,6 +2222,8 @@ def save_bmesh(
         deduplicate_uvs,
         crease_angle,
         two_sided_faces,
+        coordinate_name,
+        normal_transform,
     )
     geometry_text = geometry_buffer.getvalue()
     geometry_indent = f"{indent}\t"
@@ -996,12 +2293,19 @@ def save_object(
     geometry_cache,
     geometry_group,
     two_sided_faces=False,
+    coordinate_name=None,
+    material_name=None,
+    material_names=None,
+    coordinate_names=None,
+    export_normals=False,
 ):
-    """Evaluate and export a single mesh object."""
-    if obj.type != "MESH":
-        raise TypeError(f"Expected a mesh object, got {obj.type!r}")
+    """Evaluate and export one mesh or static Blender Text object."""
+    if obj.type not in {"MESH", "FONT"}:
+        raise TypeError(f"Expected a mesh or text object, got {obj.type!r}")
 
+    two_sided_faces = two_sided_faces or getattr(obj, "vrml_two_sided_faces", False)
     obj_eval = None
+    mesh_owner = None
     bm = None
     try:
         if use_mesh_modifiers:
@@ -1010,23 +2314,37 @@ def save_object(
 
             depsgraph = bpy.context.evaluated_depsgraph_get()
             obj_eval = obj.evaluated_get(depsgraph)
+            mesh_owner = obj_eval
             mesh = obj_eval.to_mesh(
                 preserve_all_data_layers=True,
                 depsgraph=depsgraph,
             )
+        elif obj.type == "FONT":
+            mesh_owner = obj
+            mesh = obj.to_mesh()
+        else:
+            if export_normals and obj.mode == "EDIT":
+                obj.update_from_editmode()
+            mesh = obj.data
+
+        if obj.type == "FONT" and (mesh is None or not mesh.polygons):
+            return 0
+        if mesh_owner is None and obj.mode == "EDIT" and not export_normals:
+            bm = bmesh.from_edit_mesh(mesh).copy()
+        else:
             bm = bmesh.new()
             bm.from_mesh(mesh)
-        else:
-            mesh = obj.data
-            if obj.mode == "EDIT":
-                bm = bmesh.from_edit_mesh(mesh).copy()
-            else:
-                bm = bmesh.new()
-                bm.from_mesh(mesh)
 
+        normal_transform = None
+        if export_normals and len(mesh.corner_normals):
+            from mathutils import Matrix
+
+            _store_corner_normals(bm, mesh)
+            normal_transform = Matrix.Identity(3)
         bmesh.ops.triangulate(bm, faces=list(bm.faces))
         crease_angle = _crease_angle_for_mesh(obj, bm, use_mesh_modifiers)
-        _split_sharp_edges_for_crease_angle(bm, crease_angle)
+        if normal_transform is None:
+            _split_sharp_edges_for_crease_angle(bm, crease_angle)
         object_matrix = obj_eval.matrix_world if obj_eval is not None else obj.matrix_world
         export_matrix = global_matrix @ object_matrix
         transform = (
@@ -1034,8 +2352,32 @@ def save_object(
             if geometry_cache is not None
             else None
         )
+        if (
+            transform is None
+            and geometry_cache is not None
+            and _matrix_flips_winding(export_matrix)
+        ):
+            # VRML97 Transform.scale must be positive. Move one fixed local
+            # reflection into the mesh so all mirrored linked copies can USE
+            # the same geometry, while their remaining transforms stay legal.
+            from mathutils import Matrix
+
+            reflection = Matrix.Identity(4)
+            reflection[0][0] = -1.0
+            mirrored_transform = _decompose_vrml_transform(
+                export_matrix @ reflection
+            )
+            if mirrored_transform is not None:
+                _apply_baked_transform(bm, reflection)
+                if normal_transform is not None:
+                    normal_transform = reflection.to_3x3()
+                transform = mirrored_transform
         if transform is None:
             _apply_baked_transform(bm, export_matrix)
+            if normal_transform is not None:
+                normal_transform = export_matrix.to_3x3().inverted_safe().transposed()
+        if normal_transform is not None:
+            bm.normal_update()
         bm.verts.index_update()
         bm.faces.index_update()
 
@@ -1139,6 +2481,13 @@ def save_object(
                         crease_angle,
                         [material_settings[material_index]],
                         two_sided_faces,
+                        (
+                            coordinate_names.get(material_index)
+                            if coordinate_names
+                            else None
+                        ),
+                        material_names.get(material_index) if material_names else None,
+                        normal_transform,
                     )
                 finally:
                     subset.free()
@@ -1164,6 +2513,12 @@ def save_object(
                 crease_angle,
                 material_settings,
                 two_sided_faces,
+                coordinate_name,
+                (
+                    material_name
+                    or (material_names.get(0) if material_names else None)
+                ),
+                normal_transform,
             )
         if transform is not None:
             fw("\t]\n")
@@ -1172,8 +2527,8 @@ def save_object(
     finally:
         if bm is not None:
             bm.free()
-        if obj_eval is not None:
-            obj_eval.to_mesh_clear()
+        if mesh_owner is not None:
+            mesh_owner.to_mesh_clear()
 
 
 def save(
@@ -1194,8 +2549,17 @@ def save(
     compact_output=False,
     create_wrz=False,
     two_sided_faces=False,
+    export_animation=False,
+    animation_loop=False,
+    animation_frame_step=1,
+    animation_play_together=False,
+    animation_start_automatically=False,
+    export_interactive=False,
+    export_static_text_as_mesh=False,
+    export_normals=False,
+    animation_optimization="OFF",
 ):
-    """Export mesh objects from the current context to a VRML 2.0 file."""
+    """Export objects from the current context to a VRML 2.0 file."""
     if global_matrix is None:
         from mathutils import Matrix
 
@@ -1204,32 +2568,192 @@ def save(
     scene = context.scene
     source_objects = context.selected_objects if use_selection else scene.objects
     mesh_objects = [obj for obj in source_objects if obj.type == "MESH"]
-
-    if not mesh_objects:
-        operator.report({"WARNING"}, "No mesh objects were available to export")
-        return {"CANCELLED"}
+    static_text_objects = [
+        obj for obj in source_objects if obj.type == "FONT" and obj.data.body.strip()
+    ] if export_static_text_as_mesh else []
 
     copy_set = set()
     if geometry_reuse not in {"LINKED", "IDENTICAL", "OFF"}:
         raise ValueError(f"Unknown geometry reuse mode: {geometry_reuse!r}")
     if not 0 <= decimal_places <= 9:
         raise ValueError("Decimal places must be between 0 and 9")
+    if animation_frame_step < 1:
+        raise ValueError("Animation frame step must be at least 1")
+    if animation_optimization not in {"OFF", "EXACT", "BALANCED", "SMALL"}:
+        raise ValueError("Unknown animation optimization mode")
+
+    if not mesh_objects and not static_text_objects and not export_interactive:
+        operator.report({"WARNING"}, "No mesh objects or enabled static text were available to export")
+        return {"CANCELLED"}
+
+    animation_frame = None
+    transform_animations = []
+    animation_cycle_interval = 0.0
+    if export_animation:
+        animation_frame = scene.frame_start
+        fps_base = float(scene.render.fps_base)
+        if fps_base <= 0 or scene.render.fps <= 0:
+            raise ValueError("Scene frame rate must be greater than zero")
+        fps = float(scene.render.fps) / fps_base
+        animation_cycle_interval = (scene.frame_end - scene.frame_start) / fps
+        groups = {}
+        for obj in mesh_objects:
+            start, end = scene.frame_start, scene.frame_end
+            if getattr(obj, "vrml_custom_frame_range", False):
+                start, end = obj.vrml_frame_start, obj.vrml_frame_end
+                if end <= start:
+                    raise ValueError(
+                        f"{obj.name}: Custom Frame Range End ({end}) must be after Start ({start})"
+                    )
+            groups.setdefault((start, end), []).append(obj)
+
+        for (start, end), objects in groups.items():
+            with _temporary_scene_frame(scene, start if start != scene.frame_start else None):
+                group = _sample_animation_range(
+                    scene, objects, global_matrix, start, end, animation_frame_step,
+                    use_mesh_modifiers, use_color, color_type,
+                )
+            for animation in group:
+                obj = animation["object"]
+                speed = getattr(obj, "vrml_animation_speed", 1.0)
+                delay = getattr(obj, "vrml_animation_delay", 0.0)
+                if not math.isfinite(speed) or speed <= 0 or not math.isfinite(delay) or delay < 0:
+                    raise ValueError(f"{obj.name}: check Playback Speed and Start Delay")
+                animation["start_frame"] = start
+                animation["cycle_interval"] = (end - start) / fps / speed
+                animation["start_delay"] = delay
+            transform_animations.extend(group)
+
+        for index, animation in enumerate(transform_animations, start=1):
+            animation["transform_name"] = f"AnimatedTransform_{index}"
+            animation["location_interpolator_name"] = f"LocationInterpolator_{index}"
+            animation["rotation_interpolator_name"] = f"RotationInterpolator_{index}"
+            animation["scale_interpolator_name"] = f"ScaleInterpolator_{index}"
+            coordinate_indices = sorted(
+                animation.get("coordinate_values_by_index", {})
+            )
+            multiple_coordinate_shapes = len(coordinate_indices) > 1
+            animation["coordinate_names"] = {}
+            animation["coordinate_interpolator_names"] = {}
+            for material_index in coordinate_indices:
+                suffix = (
+                    f"_{material_index + 1}" if multiple_coordinate_shapes else ""
+                )
+                animation["coordinate_names"][material_index] = (
+                    f"AnimatedCoordinates_{index}{suffix}"
+                )
+                animation["coordinate_interpolator_names"][material_index] = (
+                    f"CoordinateInterpolator_{index}{suffix}"
+                )
+            material_indices = sorted(
+                animation.get("material_channels_by_index", {})
+            )
+            multiple_materials = len(material_indices) > 1
+            animation["material_names"] = {}
+            animation["material_interpolator_names"] = {}
+            for material_index in material_indices:
+                suffix = f"_{material_index + 1}" if multiple_materials else ""
+                animation["material_names"][material_index] = (
+                    f"AnimatedMaterial_{index}{suffix}"
+                )
+                animation["material_interpolator_names"][material_index] = {
+                    field: (
+                        f"ColorInterpolator_{index}{suffix}"
+                        if field == "diffuse_color"
+                        else f"{label}Interpolator_{index}{suffix}"
+                    )
+                    for field, label, _vrml_field in (
+                        _VRML2_ANIMATED_COLOR_FIELDS
+                        + _VRML2_ANIMATED_SCALAR_FIELDS
+                    )
+                }
+            animation["clock_name"] = f"AnimationClock_{index}"
+            animation["touch_name"] = f"AnimationTouch_{index}"
+            animation["visibility_switch_name"] = f"VisibilitySwitch_{index}"
+            animation["visibility_script_name"] = f"VisibilityScript_{index}"
+            animation.setdefault("has_coordinates", False)
+            animation.setdefault("has_material", False)
+            animation.setdefault("has_visibility", False)
+    # Object pointers in the saved settings can have different Python wrappers.
+    animations_by_object = {a["object"]: a for a in transform_animations}
+    if export_animation:
+        for obj in mesh_objects:
+            if obj in animations_by_object:
+                continue
+            if getattr(obj, "vrml_custom_frame_range", False):
+                raise ValueError(
+                    f"{obj.name}: no animation exported in frames {obj.vrml_frame_start}–"
+                    f"{obj.vrml_frame_end}. Check keyframes, Sample Every and export options"
+                )
+            if getattr(obj, "vrml_animation_trigger", "CLICK") == "LOOP":
+                raise ValueError(f"{obj.name}: Loop needs an exported animation")
+            if getattr(obj, "vrml_animation_trigger", "CLICK") in {"HOVER", "HOVER_TOGGLE"}:
+                raise ValueError(
+                    f"{obj.name} has a hover trigger but no exported animation. "
+                    "Choose the trigger on the moving mesh and check the scene frame range"
+                )
+            if getattr(obj, "vrml_animation_toggle", False):
+                raise ValueError(
+                    f"{obj.name} has Toggle on Click but no exported animation. "
+                    "Enable it on the moving mesh and check the scene frame range"
+                )
+            if getattr(obj, "vrml_animation_button", None):
+                raise ValueError(
+                    f"{obj.name} has an Animation Button but no exported animation. "
+                    "Check the frame range, Sample Every and export options"
+                )
+
+    ctr_clicks = {}
+    ctr_materials = {}
+    ctr_rig = None
+    kept_live_text = []
+    # Resolve targets after sampling, before opening the destination. Check
+    # evaluated faces and place live text at the same frame as the mesh export.
+    with _temporary_scene_frame(scene, animation_frame):
+        if export_interactive:
+            from . import interactive
+
+            script, events, nodes, ctr_clicks, ctr_materials = interactive.prepare(
+                scene, mesh_objects, use_selection, use_mesh_modifiers, global_matrix,
+                animations_by_object if export_animation else None,
+            )
+            if ctr_materials and (not use_color or color_type != "MATERIAL"):
+                raise ValueError("CTR glow bindings require Colors / Materials and Material Settings")
+            ctr_rig = io.StringIO()
+            interactive.write_rig(ctr_rig.write, script, events, nodes, decimal_places)
+            live_text = {binding.target for binding, _, _, _ in nodes if binding.kind == "TEXT"}
+            kept_live_text = [obj.name for obj in static_text_objects if obj in live_text]
+            static_text_objects = [obj for obj in static_text_objects if obj not in live_text]
+        sensors = _animation_sensors(
+            scene, transform_animations, mesh_objects, ctr_clicks, animation_loop, use_mesh_modifiers
+        )
+    export_objects = mesh_objects + static_text_objects
 
     geometry_cache = {} if geometry_reuse != "OFF" else None
     mesh_data_counts = {}
     if geometry_reuse == "LINKED":
-        for obj in mesh_objects:
+        for obj in export_objects:
             mesh_key = _mesh_data_identity(obj)
             mesh_data_counts[mesh_key] = mesh_data_counts.get(mesh_key, 0) + 1
     reused_geometry_count = 0
     base_dst = os.path.dirname(os.path.abspath(filepath)) or os.getcwd()
 
-    with open(filepath, "w", encoding="utf-8", newline="\n") as file:
+    with _temporary_scene_frame(scene, animation_frame), open(
+        filepath, "w", encoding="utf-8", newline="\n"
+    ) as file:
         fw = file.write
         fw("#VRML V2.0 utf8\n")
         fw("# Exported from Blender with the VRML2 Exporter extension\n")
+        if ctr_rig is not None or any(
+            a.get("trigger") or a["start_delay"] or getattr(a["object"], "vrml_custom_frame_range", False)
+            or getattr(a["object"], "vrml_animation_speed", 1.0) != 1.0
+            for a in transform_animations
+        ):
+            from . import interactive
 
-        for obj in mesh_objects:
+            interactive.write_world_info(fw, scene.name)
+
+        for obj in export_objects:
             if include_object_comments:
                 fw("\n# Object: %r\n" % obj.name)
             else:
@@ -1243,8 +2767,23 @@ def save(
                     geometry_group = None
                 else:
                     geometry_group = ("LINKED", mesh_key)
+            animation = animations_by_object.get(obj) if animations_by_object else None
+            # Transform deltas, deformation and material keys all assume this
+            # exact base pose. The outer context restores the user's timeline.
+            base_frame = animation["start_frame"] if animation else animation_frame
+            if base_frame is not None and scene.frame_current != base_frame:
+                scene.frame_set(base_frame)
+            sensor = sensors.get(obj) if sensors else None
+            ctr_material = ctr_materials.get(obj) if ctr_rig is not None else None
+            if sensor and animation is None:
+                fw(f"Group {{\n\tchildren [\n\t\tDEF {sensor} TouchSensor {{ }}\n")
+            if animation is not None and animation["has_coordinates"]:
+                object_geometry_cache = None
+                geometry_group = None
+            object_buffer = io.StringIO() if animation is not None else None
+            object_writer = object_buffer.write if object_buffer is not None else fw
             reused_geometry_count += save_object(
-                fw,
+                object_writer,
                 global_matrix,
                 obj,
                 base_dst,
@@ -1259,7 +2798,74 @@ def save(
                 object_geometry_cache,
                 geometry_group,
                 two_sided_faces=two_sided_faces,
+                coordinate_name=(
+                    animation["coordinate_names"].get(0)
+                    if animation is not None and animation["has_coordinates"]
+                    else None
+                ),
+                coordinate_names=(
+                    animation["coordinate_names"]
+                    if animation is not None and animation["has_coordinates"]
+                    else None
+                ),
+                material_names=(
+                    animation["material_names"]
+                    if animation is not None and animation["has_material"]
+                    else None
+                ),
+                material_name=ctr_material,
+                **({"export_normals": True} if export_normals and not (
+                    animation is not None and animation["has_coordinates"]
+                ) else {}),
             )
+            if sensor and animation is None:
+                fw("\t]\n}\n")
+            if animation is not None:
+                fw(f"DEF {animation['transform_name']} Transform {{\n")
+                if animation["has_rotation"] or animation["has_scale"]:
+                    fw(
+                        "\tcenter %s %s %s\n"
+                        % tuple(
+                            _format_float(component, decimal_places)
+                            for component in animation["center"]
+                        )
+                    )
+                if animation["has_scale"]:
+                    fw(
+                        "\tscaleOrientation %s %s %s %s\n"
+                        % tuple(
+                            _format_float(component, decimal_places)
+                            for component in animation["scale_orientation"]
+                        )
+                    )
+                fw("\tchildren [\n")
+                if animation["has_visibility"]:
+                    initial_choice = 0 if animation["visibility_values"][0] else -1
+                    fw(
+                        f"\t\tDEF {animation['visibility_switch_name']} Switch {{\n"
+                    )
+                    fw(f"\t\t\twhichChoice {initial_choice}\n")
+                    fw("\t\t\tchoice [\n")
+                    fw(_indent_block(object_buffer.getvalue(), "\t\t\t\t"))
+                    fw("\t\t\t]\n")
+                    fw("\t\t}\n")
+                else:
+                    fw(_indent_block(object_buffer.getvalue(), "\t\t"))
+                if sensor:
+                    fw(f"\t\tDEF {sensor} TouchSensor {{ }}\n")
+                fw("\t]\n")
+                fw("}\n")
+
+        _write_transform_animations(
+            fw,
+            transform_animations,
+            animation_cycle_interval,
+            animation_loop,
+            decimal_places,
+            animation_play_together,
+            animation_start_automatically,
+            animation_optimization,
+        )
 
     if geometry_cache is not None:
         _remove_unused_geometry_defs(filepath, geometry_cache)
@@ -1267,13 +2873,54 @@ def save(
     if compact_output:
         _compact_wrl_file(filepath)
 
+    if ctr_rig is not None:
+        # Compact output trims whitespace line by line. Preserve the script's
+        # multiline string exactly, including whitespace inside JS literals.
+        with open(filepath, "a", encoding="utf-8", newline="\n") as file:
+            file.write(ctr_rig.getvalue())
+
     wrz_path = _write_wrz_copy(filepath) if create_wrz else None
 
     bpy_extras.io_utils.path_reference_copy(copy_set)
     message = f"Exported {len(mesh_objects)} mesh object(s) to VRML2"
+    if static_text_objects:
+        message += f"; included {len(static_text_objects)} static text object(s)"
     if reused_geometry_count:
         message += f"; reused {reused_geometry_count} geometries with DEF/USE"
+    if transform_animations:
+        location_count = sum(
+            animation["has_translation"] for animation in transform_animations
+        )
+        rotation_count = sum(
+            animation["has_rotation"] for animation in transform_animations
+        )
+        scale_count = sum(
+            animation["has_scale"] for animation in transform_animations
+        )
+        deformation_count = sum(
+            animation.get("has_coordinates", False)
+            for animation in transform_animations
+        )
+        material_count = sum(
+            animation.get("has_material", False)
+            for animation in transform_animations
+        )
+        visibility_count = sum(
+            animation.get("has_visibility", False)
+            for animation in transform_animations
+        )
+        message += (
+            f"; animated {len(transform_animations)} object transform(s)"
+            f" ({location_count} location, {rotation_count} rotation, "
+            f"{scale_count} scale, {deformation_count} deformation, "
+            f"{material_count} material, {visibility_count} visibility)"
+        )
     if wrz_path is not None:
         message += f"; created {os.path.basename(wrz_path)}"
+    if kept_live_text:
+        labels = ", ".join(kept_live_text[:3])
+        if len(kept_live_text) > 3:
+            labels += f" and {len(kept_live_text) - 3} more"
+        message += f"; kept game-controlled text live ({labels})"
     operator.report({"INFO"}, message)
     return {"FINISHED"}
