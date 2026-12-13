@@ -2,6 +2,12 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.21 - 2026-12-13
+
+- Added optional **Custom Frame Range** in Object Properties > VRML2 Export. Each mesh starts at its chosen first pose, with movement, deformation, materials and visibility sampled over that range.
+- Added **Loop** to the object's trigger menu so one decoration can repeat while other objects wait for clicks, hover or script events.
+- Preserved individual durations for motions sharing a trigger or starting together.
+
 ## 0.7.0-alpha.20 - 2026-12-13
 
 - Added **Play on Hover** and **Toggle on Hover**. The latter reverses from the current position when the pointer leaves or returns.

@@ -91,7 +91,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         name="Export Animation",
         description=(
             "Export mesh transforms, deformation, materials, and visibility "
-            "over the scene frame range using VRML animation nodes"
+            "over the scene range or each mesh's custom frame range"
         ),
         default=False,
     )
@@ -302,9 +302,9 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
 
         frame_range_row = layout.row()
         frame_range_row.active = self.export_animation
-        frame_range_row.label(text="Uses the scene start and end frames")
+        frame_range_row.label(text="Uses scene frames unless overridden per mesh")
         if self.export_animation:
-            layout.label(text="Animation triggers: Object Properties > VRML2 Export")
+            layout.label(text="Triggers and ranges: Object Properties > VRML2 Export")
 
         layout.separator()
         layout.prop(self, "export_interactive")
@@ -434,7 +434,15 @@ class VRML_PT_object_export(bpy.types.Panel):
         self.layout.prop(context.object, "vrml_two_sided_faces")
         if context.object.type == "MESH":
             self.layout.prop(context.object, "vrml_animation_trigger")
-            self.layout.prop(context.object, "vrml_animation_button")
+            if context.object.vrml_animation_trigger != "LOOP" or context.object.vrml_animation_button:
+                self.layout.prop(context.object, "vrml_animation_button")
+            self.layout.prop(context.object, "vrml_custom_frame_range")
+            if context.object.vrml_custom_frame_range:
+                row = self.layout.row(align=True)
+                row.prop(context.object, "vrml_frame_start")
+                row.prop(context.object, "vrml_frame_end")
+                if context.object.vrml_frame_end <= context.object.vrml_frame_start:
+                    self.layout.label(text="End must be after Start", icon="ERROR")
 
 
 # Keep reading the original toggle property so existing .blend files work
@@ -444,6 +452,7 @@ _TRIGGERS = (
     ("TOGGLE", "Toggle on Click", "Click to play forward, then click again after it finishes to play backward", 1),
     ("HOVER", "Play on Hover", "Play once when the pointer enters. Leaving does not interrupt playback", 2),
     ("HOVER_TOGGLE", "Toggle on Hover", "Play forward while pointing at the target and reverse when the pointer leaves", 3),
+    ("LOOP", "Loop", "Start on load and repeat this mesh's animation independently of the export settings", 4),
 )
 
 
@@ -481,11 +490,23 @@ def register():
         default=False, options={"HIDDEN"},
     )
     bpy.types.Object.vrml_trigger_mode = IntProperty(
-        min=0, max=3, default=0, options={"HIDDEN"},
+        min=0, max=4, default=0, options={"HIDDEN"},
     )
     bpy.types.Object.vrml_animation_trigger = EnumProperty(
         name="Animation Trigger", items=_TRIGGERS, options=set(),
         get=_get_animation_trigger, set=_set_animation_trigger,
+    )
+    bpy.types.Object.vrml_custom_frame_range = BoolProperty(
+        name="Custom Frame Range", default=False, options=set(),
+        description="Export just this mesh's chosen frames. Playback starts from its Start pose without a delay",
+    )
+    bpy.types.Object.vrml_frame_start = IntProperty(
+        name="Start", default=1, min=0, max=1048574, options=set(),
+        description="First frame and initial pose in the viewer",
+    )
+    bpy.types.Object.vrml_frame_end = IntProperty(
+        name="End", default=25, min=0, max=1048574, options=set(),
+        description="Last frame to include, even when sampling every few frames",
     )
     bpy.types.Object.vrml_two_sided_faces = BoolProperty(
         name="Two-Sided Faces",
@@ -503,6 +524,9 @@ def unregister():
     del bpy.types.Scene.vrml_ctr_item
     del bpy.types.Object.vrml_animation_button
     del bpy.types.Object.vrml_animation_trigger
+    del bpy.types.Object.vrml_custom_frame_range
+    del bpy.types.Object.vrml_frame_start
+    del bpy.types.Object.vrml_frame_end
     del bpy.types.Object.vrml_trigger_mode
     del bpy.types.Object.vrml_animation_toggle
     del bpy.types.Object.vrml_two_sided_faces

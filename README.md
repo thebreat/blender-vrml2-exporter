@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.20`
+- **Current package version:** `0.7.0-alpha.21`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -23,6 +23,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - Lets a separate button or an editable CTR script play one or more Blender animations.
 - Plays an opening motion backward on the next click with **Toggle on Click**.
 - Plays a motion once on hover or reverses it when the pointer leaves.
+- Lets each mesh use its own section of the timeline and repeat independently.
 - Converts Blender shade smoothing to VRML `creaseAngle` values in radians.
 - Preserves Smooth by Angle thresholds such as 30°, 45°, and 90° per reusable geometry.
 - Preserves manually marked sharp edges alongside `creaseAngle` smoothing without changing the visible mesh shape.
@@ -53,13 +54,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.20.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.21.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.20.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.21.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -149,12 +150,13 @@ size. Start with 1 for the closest match to Blender.
 
 | Option | When to use it |
 | --- | --- |
-| **Export Animation** | Use it for movement or changes you set up on the Blender timeline. The export uses the scene's start and end frames. Keep **Apply Modifiers** on if a modifier bends or deforms the mesh. |
-| **Loop Animation** | Turn it on for something that should start on load and repeat, such as a spinning decoration. Leave it off for an animation that should play once per click. |
-| **Play Animations Together** | With looping off, turn it on if one click should start all the exported animations together. Leave it off if each animated object should respond to its own click. |
+| **Export Animation** | Use it for changes you set up on the timeline. Each mesh uses the scene range unless you set its own frames. Keep **Apply Modifiers** on for bending or deformation. |
+| **Loop Animation** | Turn it on to repeat animations that use the default playback settings. To repeat just one decoration, leave this off and choose **Loop** on that mesh. |
+| **Play Animations Together** | With looping off, start the default click animations together. Shorter ones finish first. Wait until the longest finishes before replaying the group. |
 | **Start Automatically** | With looping off, turn it on if the animation should play once when the WRL opens. A click can replay it afterward. |
-| **Sample Every** | Start at **1** for one sample per Blender frame. Try **2** or **3** if the export is large, then check quick moves or bends for lost detail. The exporter always includes the final scene frame. |
-| **Animation Trigger** (Object Properties) | Choose how the viewer starts the animation: click or hover, with or without reverse playback. [Compare the four choices](#choose-an-animation-trigger). |
+| **Sample Every** | Start at **1** for one sample per Blender frame. Try **2** or **3** if the export is large, then check quick moves or bends for lost detail. Each range includes its first and last frames. |
+| **Animation Trigger** (Object Properties) | Choose click, hover or continuous playback. [Compare the choices](#choose-an-animation-trigger). |
+| **Custom Frame Range** (Object Properties) | Use **Start** and **End** to skip unrelated parts of the timeline. Leave it off to use the whole scene range. [See the windmill example](#give-each-part-its-own-frames). |
 | **Animation Button** (Object Properties) | Pick another mesh to click or hover over. Leave it empty to use the animated mesh itself. [Set up a button](#play-an-animation-with-a-button). |
 | **Export CTR Interactive Item** | Use it for a script with buttons, timers, changing lights or words. Turn on **Export Animation** too if your item uses Blender keyframes. [Set up an interactive item](#author-a-ctr-interactive-item). |
 
@@ -187,10 +189,29 @@ Select the **animated mesh**. Open **Object Properties > VRML2 Export > Animatio
 | **Toggle on Click** | Click to open a door. It stays open until you click again to close it. |
 | **Play on Hover** | Move the pointer onto the target to play once. Moving away won't stop the motion. To replay, leave and come back after it finishes. Keyframe a return trip if you want it to end where it started. |
 | **Toggle on Hover** | Point at the target to open the shutters. Keep pointing to hold them open. Move away to reverse, even halfway through. Keyframe only the opening motion. |
+| **Loop** | Start automatically and repeat this mesh's motion. Leave its **Animation Button** empty. Other meshes can still wait for a click or hover. |
 
 For hover, use **Export Animation**. No **Export CTR Interactive Item** or hand-written code is needed. The viewer must support VRML scripts and pointer hover. Choose a click option if your audience uses touchscreens.
 
 **Example: shutters.** Animate both shutters from closed to open. On each shutter, choose **Toggle on Hover** and set **Animation Button** to the same stationary switch. That way the target stays under the pointer as the shutters move. Parts with the same trigger and button share playback. Hover and toggle triggers wait for input even if other objects start automatically or loop.
+
+## Give each part its own frames
+
+You can put several motions on one Blender timeline and export them together. For example, set the scene to **24 fps** and frames **1–147**. Keyframe these parts:
+
+| Moving mesh | Start | End | Animation Trigger | Result |
+| --- | ---: | ---: | --- | --- |
+| Door | 1 | 25 | Toggle on Click | Click to open or close in one second. |
+| Both shutters | 26 | 74 | Toggle on Hover | Hover over their shared button to open them in two seconds. |
+| Windmill sails | 75 | 147 | Loop | Repeat one full turn every three seconds. |
+
+1. Select a moving mesh. Open **Object Properties > VRML2 Export**, choose **Animation Trigger**, then turn on **Custom Frame Range** and enter **Start** and **End**.
+2. Repeat for each moving mesh. For the two shutters, choose the same gold switch as **Animation Button** on both. The stationary switch doesn't need its own range.
+3. Save the .blend. Choose **File > Export > VRML2 (.wrl)**. Turn on **Export Animation** and leave the export-wide **Loop Animation** off.
+
+**Start is a pose, not a delay.** The windmill starts turning as soon as the item loads. The shutters wait in their frame 26 pose until you hover. Blender still plays the original timeline. The ranges only change what the exporter writes.
+
+If nothing moves, check that **End** is later than **Start**, that the selected mesh changes within those frames and that **Sample Every** is set to **1**. For a rig, put the range on the mesh that bends. Turning off **Custom Frame Range** restores the scene range without removing any keyframes.
 
 ## Play an animation with a button
 
@@ -200,7 +221,7 @@ For a simple switch, you don't need a script.
 2. Select the **gate** (the part that moves). In **Object Properties > VRML2 Export > Animation Button**, pick the switch mesh (the part you click).
 3. If the gate has several moving parts, give each animated mesh the same button. They will start together. You can give a second gate its own switch.
 4. Export with **Export Animation** on. Include the switch and the moving parts if using **Selection Only**. Leave **Export CTR Interactive Item** off unless you also use a script.
-5. In the viewer, click the switch. The gate plays once through the scene frame range. Click again after it finishes to replay from the start. To return smoothly to the starting position, key that pose again on the last frame.
+5. In the viewer, click the switch. The gate plays once through its exported frame range. Click again after it finishes to replay from the start. To return smoothly to the starting position, key that pose again on the last frame.
 
 Meshes assigned to a button or **Play Animation** wait for their trigger. **Loop Animation**, **Start Automatically** and **Play Animations Together** still apply to the other animated meshes. For example, snow can keep falling while the gate waits. Clear **Animation Button** with the X to restore normal playback.
 
@@ -258,7 +279,7 @@ You can combine a scripted **Material Glow** with keyframed color or movement. I
 ## Known limitations
 
 - The extension exports meshes and supported text. Cameras, lights, bones, IK targets, and the Blender scene hierarchy do not become controls in the WRL. For IK, keyframe the target in Blender and export the resulting mesh motion.
-- Animation covers mesh movement, rotation, positive scale, shape keys, compatible modifiers, all six Material Studio fields and render visibility. Deformation requires stable mesh topology. Scale that reaches zero or becomes negative, and topology changes are not supported. Button and script triggers play the scene's full exported frame range, not individual clips.
+- Animation covers mesh movement, rotation, positive scale, shape keys, compatible modifiers, all six Material Studio fields and render visibility. Deformation requires stable mesh topology. Scale that reaches zero or becomes negative, and topology changes are not supported. Each mesh has one exported range for all of its changes. You cannot yet choose between several clips on the same mesh.
 - Visibility animation uses a standard VRML97 `Script` and `Switch`. The target viewer must permit ECMAScript execution. An object that ends hidden cannot be clicked again because it has no visible surface; animate it back to visible by the final frame or use looping mode.
 - Geometry is triangulated during export.
 - Mirrored (negative-scale) linked objects can reuse a separate reflected geometry when the remaining transform has no shear. A mesh used both normally and mirrored needs two geometry definitions because VRML97 `Transform` scale values must be positive. Sheared transforms are still baked per object. Reflected geometry has its triangle winding corrected for one-sided VRML viewers.

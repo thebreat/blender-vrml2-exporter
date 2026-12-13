@@ -77,6 +77,18 @@ teal door and move away. It should open and close once. Hover over the gold
 button for two seconds to open both shutters. They should stay open until
 you leave. Move away and back mid-motion to check smooth reversal.
 
+Run the custom frame range check in a separate background process:
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python tests/blender_animation_ranges_test.py
+```
+
+Pass `-- NEW_DIRECTORY` to keep Windmill Cottage. In CTR the sails should
+turn once every three seconds, even while the one-second door toggle and
+two-second shutter hover are active. Check that the motions start as soon
+as triggered. The test also checks shared controls with unequal durations,
+sample steps, out-of-range keys, timeline restoration and invalid ranges.
+
 Run the IK animation check inside Blender with:
 
 ```bash

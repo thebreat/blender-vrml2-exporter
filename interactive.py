@@ -81,9 +81,14 @@ def prepare(scene, mesh_objects, use_selection, use_mesh_modifiers, global_matri
             continue
         if obj not in mesh_objects:
             raise ValueError(f"{label} needs an exported mesh object")
-        mesh_object = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
-        if not mesh_object.data.polygons:
-            raise ValueError(f"{label} needs mesh faces after export modifiers")
+        with writer._control_at_start(scene if animations is not None else None, obj, depsgraph) as mesh_object:
+            if not mesh_object.data.polygons:
+                raise ValueError(f"{label} needs mesh faces after export modifiers")
+            if kind == "GLOW" and (
+                len(mesh_object.material_slots) != 1
+                or mesh_object.material_slots[0].material is None
+            ):
+                raise ValueError(f"{label} needs exactly one assigned material")
         if kind == "PLAY":
             if animations is None:
                 raise ValueError(f"{label}: turn on Export Animation to use Play Animation")
@@ -101,6 +106,8 @@ def prepare(scene, mesh_objects, use_selection, use_mesh_modifiers, global_matri
                 raise ValueError(f"{label}: turn off Toggle on Click on {obj.name} to use Play Animation")
             if obj.vrml_animation_trigger in {"HOVER", "HOVER_TOGGLE"}:
                 raise ValueError(f"{label}: change {obj.name} from hover to Play on Click to use Play Animation")
+            if obj.vrml_animation_trigger == "LOOP":
+                raise ValueError(f"{label}: change {obj.name} from Loop to Play on Click to use Play Animation")
             animation["trigger"] = "SCRIPT"
             nodes[-1] = (binding, animation["clock_name"], event, None)
             for prop, declaration, _ in TIMER_OUTPUTS[1:]:
@@ -108,11 +115,6 @@ def prepare(scene, mesh_objects, use_selection, use_mesh_modifiers, global_matri
                 if output:
                     _declare_event(events, output, declaration, label)
             continue
-        if kind == "GLOW" and (
-            len(mesh_object.material_slots) != 1
-            or mesh_object.material_slots[0].material is None
-        ):
-            raise ValueError(f"{label} needs exactly one assigned material")
         if kind == "GLOW" and animations and obj in animations:
             animation = animations[obj]
             channels = animation.get("material_channels_by_index", {}).get(0, {})

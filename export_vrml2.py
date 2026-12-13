@@ -1127,6 +1127,36 @@ def _sample_visibility_animations(scene, mesh_objects, frames):
     }
 
 
+def _sample_animation_range(scene, objects, matrix, start, end, step,
+                            use_modifiers, use_color, color_type):
+    """Sample a group with the same endpoints. All channels use local time."""
+    frames, animations = _sample_transform_animations(scene, objects, matrix, start, end, step)
+    if len(frames) < 2:
+        return animations
+    fractions = tuple((frame - start) / (end - start) for frame in frames)
+    by_id = {id(a["object"]): a for a in animations}
+    coordinates = _sample_coordinate_animations(
+        scene, objects, matrix, frames, use_modifiers, use_color, color_type
+    )
+    materials = _sample_material_animations(scene, objects, frames, use_color, color_type)
+    visibility = _sample_visibility_animations(scene, objects, frames)
+    for samples, flag, field in (
+        (coordinates, "has_coordinates", "coordinate_values_by_index"),
+        (materials, "has_material", "material_channels_by_index"),
+        (visibility, "has_visibility", "visibility_values"),
+    ):
+        for obj in objects:
+            key = id(obj)
+            if key not in samples:
+                continue
+            if key not in by_id:
+                by_id[key] = _empty_object_animation(obj, fractions, frames)
+                animations.append(by_id[key])
+            by_id[key][flag] = True
+            by_id[key][field] = samples[key]
+    return animations
+
+
 def _empty_object_animation(obj, fractions, frames):
     """Create a neutral animation record for non-transform animation channels."""
     return {
@@ -1265,7 +1295,17 @@ def _coordinate_animation_decimal_places(point_frames, requested, maximum=9):
     return maximum
 
 
-def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifiers):
+@contextmanager
+def _control_at_start(scene, obj, depsgraph):
+    """Check button and binding geometry at its exported pose."""
+    start = None
+    if scene is not None and getattr(obj, "vrml_custom_frame_range", False):
+        start = obj.vrml_frame_start
+    with _temporary_scene_frame(scene, start):
+        yield obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+
+
+def _animation_sensors(scene, animations, mesh_objects, clicks, loop, use_mesh_modifiers):
     """Share one TouchSensor per clickable mesh, even for several actions."""
     sensors = clicks.copy()
     buttons = set()
@@ -1280,6 +1320,11 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
         if button is not None:
             buttons.add(button)
         trigger = getattr(obj, "vrml_animation_trigger", "CLICK")
+        if trigger == "LOOP":
+            if button is not None:
+                raise ValueError(f"{obj.name}: clear Animation Button to use Loop")
+            animation["trigger"] = "LOOP"
+            continue
         if trigger in {"HOVER", "HOVER_TOGGLE"}:
             target = button if button is not None else obj
             if not all(visibility.get(target, ())):
@@ -1309,9 +1354,9 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
         for button in buttons:
             if button not in exported:
                 raise ValueError(f"Include Animation Button '{button.name}' in your export")
-            mesh = button.evaluated_get(depsgraph) if depsgraph is not None else button
-            if not mesh.data.polygons:
-                raise ValueError(f"Animation Button '{button.name}' needs mesh faces")
+            with _control_at_start(scene, button, depsgraph) as mesh:
+                if not mesh.data.polygons:
+                    raise ValueError(f"Animation Button '{button.name}' needs mesh faces")
     return sensors
 
 
@@ -1405,29 +1450,37 @@ def _write_transform_animations(
         fw("DEF AnimationOnLoad ProximitySensor {\n")
         fw("\tsize 1000000000 1000000000 1000000000\n")
         fw("}\n")
-    if has_default and (loop or play_together):
-        fw("DEF AnimationClock TimeSensor {\n")
-        fw(
-            "\tcycleInterval %s\n"
-            % _format_float(cycle_interval, timing_decimals)
-        )
+    # A synchronized click starts every duration together. Shorter motions
+    # finish first rather than stretching to match the longest animation.
+    shared_clocks = {}
+    if loop or play_together:
+        for animation in animations:
+            if not animation.get("trigger"):
+                interval = animation.get("cycle_interval", cycle_interval)
+                if interval not in shared_clocks:
+                    suffix = f"Group_{len(shared_clocks) + 1}" if shared_clocks else ""
+                    shared_clocks[interval] = "AnimationClock" + suffix
+    for interval, name in shared_clocks.items():
+        fw(f"DEF {name} TimeSensor {{\n")
+        fw(f"\tcycleInterval {_format_float(interval, timing_decimals)}\n")
         fw(f"\tloop {'TRUE' if loop else 'FALSE'}\n")
         if not loop:
             fw("\tstartTime -1\n")
         fw("}\n")
         if start_automatically and not loop:
-            fw("ROUTE AnimationOnLoad.enterTime TO AnimationClock.set_startTime\n")
+            fw(f"ROUTE AnimationOnLoad.enterTime TO {name}.set_startTime\n")
 
     progress_by_control = {}
     for animation_index, animation in enumerate(animations, start=1):
         trigger = animation.get("trigger")
+        interval = animation.get("cycle_interval", cycle_interval)
         control = (
-            (animation["touch_name"], trigger)
+            (animation["touch_name"], trigger, interval)
             if trigger in {"TOGGLE", "HOVER", "HOVER_TOGGLE"} else None
         )
         shared_clock = (loop or play_together) and not trigger
         clock_name = (
-            "AnimationClock"
+            shared_clocks[interval]
             if shared_clock
             else animation.get("clock_name", f"AnimationClock_{animation_index}")
         )
@@ -1439,9 +1492,11 @@ def _write_transform_animations(
             fw(f"\nDEF {clock_name} TimeSensor {{\n")
             fw(
                 "\tcycleInterval %s\n"
-                % _format_float(cycle_interval, timing_decimals)
+                % _format_float(interval, timing_decimals)
             )
-            if trigger == "HOVER_TOGGLE":
+            if trigger == "LOOP":
+                fw("\tloop TRUE\n")
+            elif trigger == "HOVER_TOGGLE":
                 # Expired on load. Keep ticking across quick reversals until
                 # the Script stops the clock at either endpoint.
                 fw("\tloop TRUE\n\tstartTime 0\n\tstopTime 1\n")
@@ -1449,12 +1504,12 @@ def _write_transform_animations(
                 fw("\tloop FALSE\n\tstartTime -1\n")
             fw("}\n")
             if control:
-                sensor, mode = control
+                sensor, mode, _ = control
                 if mode == "TOGGLE":
                     progress_source = _write_toggle(fw, clock_name, sensor, animation_index)
                 else:
                     progress_source = _write_hover(
-                        fw, clock_name, sensor, animation_index, cycle_interval, mode == "HOVER_TOGGLE"
+                        fw, clock_name, sensor, animation_index, interval, mode == "HOVER_TOGGLE"
                     )
                 progress_by_control[control] = progress_source
             elif start_automatically and not trigger:
@@ -1697,10 +1752,9 @@ def _write_transform_animations(
             )
 
         if trigger == "BUTTON" or (not loop and not trigger):
-            fw(
-                f"ROUTE {animation['touch_name']}.touchTime TO "
-                f"{clock_name}.set_startTime\n"
-            )
+            targets = shared_clocks.values() if shared_clock else (clock_name,)
+            for target in targets:
+                fw(f"ROUTE {animation['touch_name']}.touchTime TO {target}.set_startTime\n")
 
 
 def _decompose_vrml_transform(matrix):
@@ -2405,98 +2459,32 @@ def save(
     animation_cycle_interval = 0.0
     if export_animation:
         animation_frame = scene.frame_start
-        sampled_frames, transform_animations = _sample_transform_animations(
-            scene,
-            mesh_objects,
-            global_matrix,
-            scene.frame_start,
-            scene.frame_end,
-            animation_frame_step,
-        )
-        coordinate_animations = _sample_coordinate_animations(
-            scene,
-            mesh_objects,
-            global_matrix,
-            sampled_frames,
-            use_mesh_modifiers,
-            use_color,
-            color_type,
-        )
-        material_animations = _sample_material_animations(
-            scene,
-            mesh_objects,
-            sampled_frames,
-            use_color,
-            color_type,
-        )
-        visibility_animations = _sample_visibility_animations(
-            scene,
-            mesh_objects,
-            sampled_frames,
-        )
-        animations_by_id = {
-            id(animation["object"]): animation
-            for animation in transform_animations
-        }
-        duration = float(scene.frame_end - scene.frame_start)
-        fractions = (
-            tuple(
-                (frame - scene.frame_start) / duration
-                for frame in sampled_frames
-            )
-            if duration > 0.0
-            else (0.0,)
-        )
+        fps_base = float(scene.render.fps_base)
+        if fps_base <= 0 or scene.render.fps <= 0:
+            raise ValueError("Scene frame rate must be greater than zero")
+        fps = float(scene.render.fps) / fps_base
+        animation_cycle_interval = (scene.frame_end - scene.frame_start) / fps
+        groups = {}
         for obj in mesh_objects:
-            object_id = id(obj)
-            coordinate_values_by_index = coordinate_animations.get(object_id)
-            if coordinate_values_by_index is None:
-                continue
-            animation = animations_by_id.get(object_id)
-            if animation is None:
-                animation = _empty_object_animation(
-                    obj,
-                    fractions,
-                    sampled_frames,
-                )
-                transform_animations.append(animation)
-                animations_by_id[object_id] = animation
-            animation["has_coordinates"] = True
-            animation["coordinate_values_by_index"] = coordinate_values_by_index
+            start, end = scene.frame_start, scene.frame_end
+            if getattr(obj, "vrml_custom_frame_range", False):
+                start, end = obj.vrml_frame_start, obj.vrml_frame_end
+                if end <= start:
+                    raise ValueError(
+                        f"{obj.name}: Custom Frame Range End ({end}) must be after Start ({start})"
+                    )
+            groups.setdefault((start, end), []).append(obj)
 
-        for obj in mesh_objects:
-            object_id = id(obj)
-            material_channels_by_index = material_animations.get(object_id)
-            if material_channels_by_index is None:
-                continue
-            animation = animations_by_id.get(object_id)
-            if animation is None:
-                animation = _empty_object_animation(
-                    obj,
-                    fractions,
-                    sampled_frames,
+        for (start, end), objects in groups.items():
+            with _temporary_scene_frame(scene, start if start != scene.frame_start else None):
+                group = _sample_animation_range(
+                    scene, objects, global_matrix, start, end, animation_frame_step,
+                    use_mesh_modifiers, use_color, color_type,
                 )
-                transform_animations.append(animation)
-                animations_by_id[object_id] = animation
-            animation["has_material"] = True
-            animation["material_channels_by_index"] = material_channels_by_index
-
-        for obj in mesh_objects:
-            object_id = id(obj)
-            visibility_values = visibility_animations.get(object_id)
-            if visibility_values is None:
-                continue
-            animation = animations_by_id.get(object_id)
-            if animation is None:
-                animation = _empty_object_animation(
-                    obj,
-                    fractions,
-                    sampled_frames,
-                )
-                transform_animations.append(animation)
-                animations_by_id[object_id] = animation
-            animation["has_visibility"] = True
-            animation["visibility_values"] = visibility_values
+            for animation in group:
+                animation["start_frame"] = start
+                animation["cycle_interval"] = (end - start) / fps
+            transform_animations.extend(group)
 
         for index, animation in enumerate(transform_animations, start=1):
             animation["transform_name"] = f"AnimatedTransform_{index}"
@@ -2548,21 +2536,19 @@ def save(
             animation.setdefault("has_coordinates", False)
             animation.setdefault("has_material", False)
             animation.setdefault("has_visibility", False)
-        fps_base = float(scene.render.fps_base)
-        if fps_base <= 0.0:
-            raise ValueError("Scene frame rate must be greater than zero")
-        frames_per_second = float(scene.render.fps) / fps_base
-        if frames_per_second <= 0.0:
-            raise ValueError("Scene frame rate must be greater than zero")
-        animation_cycle_interval = (
-            float(scene.frame_end - scene.frame_start) / frames_per_second
-        )
     # Object pointers in the saved settings can have different Python wrappers.
     animations_by_object = {a["object"]: a for a in transform_animations}
     if export_animation:
         for obj in mesh_objects:
             if obj in animations_by_object:
                 continue
+            if getattr(obj, "vrml_custom_frame_range", False):
+                raise ValueError(
+                    f"{obj.name}: no animation exported in frames {obj.vrml_frame_start}–"
+                    f"{obj.vrml_frame_end}. Check keyframes, Sample Every and export options"
+                )
+            if getattr(obj, "vrml_animation_trigger", "CLICK") == "LOOP":
+                raise ValueError(f"{obj.name}: Loop needs an exported animation")
             if getattr(obj, "vrml_animation_trigger", "CLICK") in {"HOVER", "HOVER_TOGGLE"}:
                 raise ValueError(
                     f"{obj.name} has a hover trigger but no exported animation. "
@@ -2601,7 +2587,7 @@ def save(
             kept_live_text = [obj.name for obj in static_text_objects if obj in live_text]
             static_text_objects = [obj for obj in static_text_objects if obj not in live_text]
         sensors = _animation_sensors(
-            transform_animations, mesh_objects, ctr_clicks, animation_loop, use_mesh_modifiers
+            scene, transform_animations, mesh_objects, ctr_clicks, animation_loop, use_mesh_modifiers
         )
     export_objects = mesh_objects + static_text_objects
 
@@ -2620,7 +2606,10 @@ def save(
         fw = file.write
         fw("#VRML V2.0 utf8\n")
         fw("# Exported from Blender with the VRML2 Exporter extension\n")
-        if ctr_rig is not None or any(a.get("trigger") for a in transform_animations):
+        if ctr_rig is not None or any(
+            a.get("trigger") or getattr(a["object"], "vrml_custom_frame_range", False)
+            for a in transform_animations
+        ):
             from . import interactive
 
             interactive.write_world_info(fw, scene.name)
@@ -2640,6 +2629,11 @@ def save(
                 else:
                     geometry_group = ("LINKED", mesh_key)
             animation = animations_by_object.get(obj) if animations_by_object else None
+            # Transform deltas, deformation and material keys all assume this
+            # exact base pose. The outer context restores the user's timeline.
+            base_frame = animation["start_frame"] if animation else animation_frame
+            if base_frame is not None and scene.frame_current != base_frame:
+                scene.frame_set(base_frame)
             sensor = sensors.get(obj) if sensors else None
             ctr_material = ctr_materials.get(obj) if ctr_rig is not None else None
             if sensor and animation is None:

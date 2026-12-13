@@ -556,6 +556,24 @@ def main():
                 if line.startswith("ROUTE AnimationClock_") and ".fraction_changed TO " in line:
                     route = line.split(".fraction_changed TO ")[1]
                     assert f"ROUTE AnimationToggle_1.fraction_changed TO {route}" in toggled
+            # Start midway through the animation: the mesh, material and
+            # visibility must already match frame 13 before the first click.
+            for part in (shape_obj, multi_obj, visibility_obj):
+                part.vrml_custom_frame_range = True
+                part.vrml_frame_start, part.vrml_frame_end = 13, 25
+            ranges = export(
+                extension, Path(temp) / "ranges.wrl", export_animation=True,
+                animation_frame_step=12, use_mesh_modifiers=True, use_color=True,
+                color_type="MATERIAL",
+            )
+            assert ranges.count("function tick(") == 2
+            assert ranges.count("cycleInterval 0.5") == 1
+            assert "whichChoice -1" in ranges
+            assert "field MFInt32 keyValue [ -1 0 ]" in ranges
+            assert "diffuseColor 0.5 0.5 0" in ranges
+            assert "transparency 0.4" in ranges
+            assert "5.25 2.75 2" in ranges.split("# Transform animation")[0]
+            assert scene.frame_current == 7
         finally:
             extension.unregister()
 

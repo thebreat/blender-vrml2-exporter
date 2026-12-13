@@ -157,6 +157,17 @@ def run(folder, temp):
     assert re.search(r"CTRItem_Game.stopBounce TO AnimationClock_\d+.set_stopTime", controlled)
     assert re.search(r"CTRItem_Game.repeatBounce TO AnimationClock_\d+.set_loop", controlled)
 
+    blue.vrml_custom_frame_range = True
+    blue.vrml_frame_start, blue.vrml_frame_end = 14, 26
+    short = export(path)
+    assert short.count("cycleInterval 0.5") == 1
+    assert short.count("cycleInterval 1.5") == 3
+    assert short.count("ROUTE CTRItem_Game.bounce TO ") == 2
+    blue.vrml_animation_trigger = "LOOP"
+    reject("from Loop to Play on Click")
+    blue.vrml_animation_trigger = "CLICK"
+    blue.vrml_custom_frame_range = False
+
     # The clickable mesh itself moves, changes color and takes a glow output.
     # Its one sensor should feed the script AND its own normal click clock.
     target = settings.bindings[0].target
