@@ -1276,6 +1276,15 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
         button = getattr(obj, "vrml_animation_button", None)
         if button is not None:
             buttons.add(button)
+        if getattr(obj, "vrml_animation_toggle", False):
+            visible = animation.get("visibility_values", (True,))
+            if button is None and not (visible[0] and visible[-1]):
+                raise ValueError(
+                    f"{obj.name} is hidden at one end of its animation. "
+                    "Choose a visible Animation Button so you can click it both ways"
+                )
+            animation["trigger"] = "TOGGLE"
+        elif button is not None:
             animation["trigger"] = "BUTTON"
         elif loop:
             continue
@@ -1292,6 +1301,29 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
             if not mesh.data.polygons:
                 raise ValueError(f"Animation Button '{button.name}' needs mesh faces")
     return sensors
+
+
+def _write_toggle(fw, clock_name, touch_name, index):
+    """Reverse progress, not the key arrays. Only a completed run flips direction."""
+    name = f"AnimationToggle_{index}"
+    # The TimeSensor ignores start requests while active. Don't count clicks
+    # here: an extra click mid-motion must not change the next direction.
+    script = (
+        "javascript:function tick(f) { "
+        "if (finished && f >= 1) return; "
+        "fraction_changed = backwards ? 1 - f : f; "
+        "finished = f >= 1; "
+        "if (finished) backwards = !backwards; }"
+    )
+    fw(f"DEF {name} Script {{\n")
+    fw("\teventIn SFFloat tick\n")
+    fw("\teventOut SFFloat fraction_changed\n")
+    fw("\tfield SFBool backwards FALSE\n")
+    fw("\tfield SFBool finished FALSE\n")
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {touch_name}.touchTime TO {clock_name}.set_startTime\n")
+    fw(f"ROUTE {clock_name}.fraction_changed TO {name}.tick\n")
+    return name
 
 
 def _write_transform_animations(
@@ -1331,15 +1363,21 @@ def _write_transform_animations(
         if start_automatically and not loop:
             fw("ROUTE AnimationOnLoad.enterTime TO AnimationClock.set_startTime\n")
 
+    toggles_by_sensor = {}
     for animation_index, animation in enumerate(animations, start=1):
         trigger = animation.get("trigger")
+        toggle_sensor = animation["touch_name"] if trigger == "TOGGLE" else None
         shared_clock = (loop or play_together) and not trigger
         clock_name = (
             "AnimationClock"
             if shared_clock
             else animation.get("clock_name", f"AnimationClock_{animation_index}")
         )
-        if not shared_clock:
+        progress_source = clock_name
+        if toggle_sensor in toggles_by_sensor:
+            # All toggled parts on one button share timing and direction.
+            progress_source = toggles_by_sensor[toggle_sensor]
+        elif not shared_clock:
             fw(f"\nDEF {clock_name} TimeSensor {{\n")
             fw(
                 "\tcycleInterval %s\n"
@@ -1349,7 +1387,10 @@ def _write_transform_animations(
             # The TouchSensor or world-entry sensor supplies the current time.
             fw("\tstartTime -1\n")
             fw("}\n")
-            if start_automatically and not trigger:
+            if toggle_sensor:
+                progress_source = _write_toggle(fw, clock_name, toggle_sensor, animation_index)
+                toggles_by_sensor[toggle_sensor] = progress_source
+            elif start_automatically and not trigger:
                 fw(
                     "ROUTE AnimationOnLoad.enterTime TO "
                     f"{clock_name}.set_startTime\n"
@@ -1380,7 +1421,7 @@ def _write_transform_animations(
             fw("]\n")
             fw("}\n")
             fw(
-                f"ROUTE {clock_name}.fraction_changed TO "
+                f"ROUTE {progress_source}.fraction_changed TO "
                 f"{animation['location_interpolator_name']}.set_fraction\n"
             )
             fw(
@@ -1413,7 +1454,7 @@ def _write_transform_animations(
             fw("]\n")
             fw("}\n")
             fw(
-                f"ROUTE {clock_name}.fraction_changed TO "
+                f"ROUTE {progress_source}.fraction_changed TO "
                 f"{animation['rotation_interpolator_name']}.set_fraction\n"
             )
             fw(
@@ -1446,7 +1487,7 @@ def _write_transform_animations(
             fw("]\n")
             fw("}\n")
             fw(
-                f"ROUTE {clock_name}.fraction_changed TO "
+                f"ROUTE {progress_source}.fraction_changed TO "
                 f"{animation['scale_interpolator_name']}.set_fraction\n"
             )
             fw(
@@ -1484,7 +1525,7 @@ def _write_transform_animations(
             fw("]\n")
             fw("}\n")
             fw(
-                f"ROUTE {clock_name}.fraction_changed TO "
+                f"ROUTE {progress_source}.fraction_changed TO "
                 f"{interpolator_name}.set_fraction\n"
             )
             fw(
@@ -1521,7 +1562,7 @@ def _write_transform_animations(
                 fw("]\n")
                 fw("}\n")
                 fw(
-                    f"ROUTE {clock_name}.fraction_changed TO "
+                    f"ROUTE {progress_source}.fraction_changed TO "
                     f"{interpolator_name}.set_fraction\n"
                 )
                 fw(
@@ -1550,7 +1591,7 @@ def _write_transform_animations(
                 fw("]\n")
                 fw("}\n")
                 fw(
-                    f"ROUTE {clock_name}.fraction_changed TO "
+                    f"ROUTE {progress_source}.fraction_changed TO "
                     f"{interpolator_name}.set_fraction\n"
                 )
                 fw(
@@ -1580,7 +1621,7 @@ def _write_transform_animations(
             fw(f"\turl [ {_vrml_quote(script)} ]\n")
             fw("}\n")
             fw(
-                f"ROUTE {clock_name}.fraction_changed TO "
+                f"ROUTE {progress_source}.fraction_changed TO "
                 f"{animation['visibility_script_name']}.set_fraction\n"
             )
             fw(
@@ -2453,7 +2494,14 @@ def save(
     animations_by_object = {a["object"]: a for a in transform_animations}
     if export_animation:
         for obj in mesh_objects:
-            if getattr(obj, "vrml_animation_button", None) and obj not in animations_by_object:
+            if obj in animations_by_object:
+                continue
+            if getattr(obj, "vrml_animation_toggle", False):
+                raise ValueError(
+                    f"{obj.name} has Toggle on Click but no exported animation. "
+                    "Enable it on the moving mesh and check the scene frame range"
+                )
+            if getattr(obj, "vrml_animation_button", None):
                 raise ValueError(
                     f"{obj.name} has an Animation Button but no exported animation. "
                     "Check the frame range, Sample Every and export options"
@@ -2500,7 +2548,7 @@ def save(
         fw = file.write
         fw("#VRML V2.0 utf8\n")
         fw("# Exported from Blender with the VRML2 Exporter extension\n")
-        if ctr_rig is not None or any(a.get("trigger") == "BUTTON" for a in transform_animations):
+        if ctr_rig is not None or any(a.get("trigger") for a in transform_animations):
             from . import interactive
 
             interactive.write_world_info(fw, scene.name)

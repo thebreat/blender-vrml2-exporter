@@ -54,6 +54,18 @@ tries invalid settings to verify the last good WRL survives. For a live check,
 click each colored base in CTR. Only the matching ornament and cap should
 bounce, and they should be replayable after landing.
 
+Run the toggle check in a separate background process:
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python tests/blender_animation_toggle_test.py
+```
+
+Pass `-- NEW_DIRECTORY` to keep the Snow Cottage Blender and WRL demo.
+In CTR, click the teal door once to open it. Click the gold button under
+the window to open both shutters. After the motions finish, click each
+control again to close it. Repeat in a different order and check that
+extra clicks during motion do not change the next direction.
+
 Run the IK animation check inside Blender with:
 
 ```bash

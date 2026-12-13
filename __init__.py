@@ -100,7 +100,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         name="Loop Animation",
         description=(
             "Repeat continuously and begin when the WRL opens; when disabled, "
-            "click to play once. Button and script triggers override this setting"
+            "click to play once. Buttons, toggles and script triggers override this setting"
         ),
         default=False,
     )
@@ -304,7 +304,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         frame_range_row.active = self.export_animation
         frame_range_row.label(text="Uses the scene start and end frames")
         if self.export_animation:
-            layout.label(text="Optional button: Object Properties > VRML2 Export")
+            layout.label(text="Buttons and toggles: Object Properties > VRML2 Export")
 
         layout.separator()
         layout.prop(self, "export_interactive")
@@ -434,6 +434,7 @@ class VRML_PT_object_export(bpy.types.Panel):
         self.layout.prop(context.object, "vrml_two_sided_faces")
         if context.object.type == "MESH":
             self.layout.prop(context.object, "vrml_animation_button")
+            self.layout.prop(context.object, "vrml_animation_toggle")
 
 
 classes = (
@@ -449,12 +450,21 @@ def register():
     bpy.types.Object.vrml_animation_button = PointerProperty(
         name="Animation Button",
         description=(
-            "On an animated mesh, pick another mesh to click to play it once. "
+            "On an animated mesh, pick another mesh to click to start playback. "
             "This overrides automatic, loop and play-together settings for this mesh. "
             "Leave empty for normal playback"
         ),
         type=bpy.types.Object,
         poll=lambda obj, target: target.type == "MESH" and target != obj,
+    )
+    bpy.types.Object.vrml_animation_toggle = BoolProperty(
+        name="Toggle on Click",
+        description=(
+            "Click this mesh or its Animation Button to play forward, then click again "
+            "after it finishes to play backward. Animate only the opening motion. "
+            "Overrides looping, automatic start and play together"
+        ),
+        default=False,
     )
     bpy.types.Object.vrml_two_sided_faces = BoolProperty(
         name="Two-Sided Faces",
@@ -471,6 +481,7 @@ def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     del bpy.types.Scene.vrml_ctr_item
     del bpy.types.Object.vrml_animation_button
+    del bpy.types.Object.vrml_animation_toggle
     del bpy.types.Object.vrml_two_sided_faces
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

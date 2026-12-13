@@ -2,6 +2,12 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.19 - 2026-12-13
+
+- Added **Toggle on Click** under Object Properties > VRML2 Export. Animate a door opening once; the next click plays the motion backward.
+- Let multiple toggled parts share one button, clock and playback direction without duplicating animation data.
+- Added checks for missing motion, direct clicks on objects hidden at either endpoint, and conflicting scripted playback.
+
 ## 0.7.0-alpha.18 - 2026-12-13
 
 - Added an optional Animation Button on animated meshes. One button can start several moving parts without a script.

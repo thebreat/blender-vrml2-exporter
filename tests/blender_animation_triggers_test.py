@@ -142,6 +142,9 @@ def run(folder, temp):
     binding.target = red
     reject("clear Animation Button")
     binding.target = blue
+    blue.vrml_animation_toggle = True
+    reject("turn off Toggle on Click")
+    blue.vrml_animation_toggle = False
     binding.timer_loop_event = "bounce"
     reject("conflicting types")
     binding.timer_loop_event = ""

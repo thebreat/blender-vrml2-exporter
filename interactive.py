@@ -97,6 +97,8 @@ def prepare(scene, mesh_objects, use_selection, use_mesh_modifiers, global_matri
                 raise ValueError(f"{label}: use only one Play Animation binding for {obj.name}")
             if obj.vrml_animation_button:
                 raise ValueError(f"{label}: clear Animation Button on {obj.name} to use Play Animation")
+            if obj.vrml_animation_toggle:
+                raise ValueError(f"{label}: turn off Toggle on Click on {obj.name} to use Play Animation")
             animation["trigger"] = "SCRIPT"
             nodes[-1] = (binding, animation["clock_name"], event, None)
             for prop, declaration, _ in TIMER_OUTPUTS[1:]:

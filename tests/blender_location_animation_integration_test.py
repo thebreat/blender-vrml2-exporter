@@ -536,6 +536,29 @@ def main():
         assert "ScalarInterpolator" not in static
         assert "AnimatedTransform" not in static
 
+        # Every channel should follow one reversible clock, with no second
+        # set of sampled coordinates or material keys for the return trip.
+        extension.register()
+        try:
+            for part in (obj, rotating_obj, shape_obj, armature_mesh_obj,
+                         color_obj, multi_obj, visibility_obj):
+                part.vrml_animation_toggle = True
+                part.vrml_animation_button = static_obj
+            toggled = export(
+                extension, Path(temp) / "toggle.wrl", export_animation=True,
+                animation_frame_step=12, use_mesh_modifiers=True, use_color=True,
+                color_type="MATERIAL",
+            )
+            assert toggled.count("TimeSensor {") == toggled.count("TouchSensor {") == 1
+            assert toggled.count("function tick(") == 1
+            assert toggled.count("keyValue [") == animated.count("keyValue [")
+            for line in animated.splitlines():
+                if line.startswith("ROUTE AnimationClock_") and ".fraction_changed TO " in line:
+                    route = line.split(".fraction_changed TO ")[1]
+                    assert f"ROUTE AnimationToggle_1.fraction_changed TO {route}" in toggled
+        finally:
+            extension.unregister()
+
     clear_scene()
     bpy.data.meshes.remove(mesh)
     bpy.data.meshes.remove(shape_mesh)
