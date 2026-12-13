@@ -100,7 +100,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         name="Loop Animation",
         description=(
             "Repeat continuously and begin when the WRL opens; when disabled, "
-            "click to play once. Buttons, toggles and script triggers override this setting"
+            "click to play once. Buttons, toggles, hover and script triggers override this setting"
         ),
         default=False,
     )
@@ -304,7 +304,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         frame_range_row.active = self.export_animation
         frame_range_row.label(text="Uses the scene start and end frames")
         if self.export_animation:
-            layout.label(text="Buttons and toggles: Object Properties > VRML2 Export")
+            layout.label(text="Animation triggers: Object Properties > VRML2 Export")
 
         layout.separator()
         layout.prop(self, "export_interactive")
@@ -433,8 +433,27 @@ class VRML_PT_object_export(bpy.types.Panel):
     def draw(self, context):
         self.layout.prop(context.object, "vrml_two_sided_faces")
         if context.object.type == "MESH":
+            self.layout.prop(context.object, "vrml_animation_trigger")
             self.layout.prop(context.object, "vrml_animation_button")
-            self.layout.prop(context.object, "vrml_animation_toggle")
+
+
+# Keep reading the original toggle property so existing .blend files work
+# without a load handler, file migration or resave. Enum callbacks use numbers.
+_TRIGGERS = (
+    ("CLICK", "Play on Click", "Normal playback: click to play once unless the export settings start it automatically", 0),
+    ("TOGGLE", "Toggle on Click", "Click to play forward, then click again after it finishes to play backward", 1),
+    ("HOVER", "Play on Hover", "Play once when the pointer enters. Leaving does not interrupt playback", 2),
+    ("HOVER_TOGGLE", "Toggle on Hover", "Play forward while pointing at the target and reverse when the pointer leaves", 3),
+)
+
+
+def _get_animation_trigger(obj):
+    return 1 if obj.vrml_animation_toggle else obj.vrml_trigger_mode
+
+
+def _set_animation_trigger(obj, value):
+    obj.vrml_animation_toggle = value == 1
+    obj.vrml_trigger_mode = 0 if value == 1 else value
 
 
 classes = (
@@ -450,21 +469,23 @@ def register():
     bpy.types.Object.vrml_animation_button = PointerProperty(
         name="Animation Button",
         description=(
-            "On an animated mesh, pick another mesh to click to start playback. "
+            "Optional: pick a separate mesh to click or hover over. "
             "This overrides automatic, loop and play-together settings for this mesh. "
-            "Leave empty for normal playback"
+            "Leave empty to use the animated mesh itself"
         ),
         type=bpy.types.Object,
         poll=lambda obj, target: target.type == "MESH" and target != obj,
     )
     bpy.types.Object.vrml_animation_toggle = BoolProperty(
         name="Toggle on Click",
-        description=(
-            "Click this mesh or its Animation Button to play forward, then click again "
-            "after it finishes to play backward. Animate only the opening motion. "
-            "Overrides looping, automatic start and play together"
-        ),
-        default=False,
+        default=False, options={"HIDDEN"},
+    )
+    bpy.types.Object.vrml_trigger_mode = IntProperty(
+        min=0, max=3, default=0, options={"HIDDEN"},
+    )
+    bpy.types.Object.vrml_animation_trigger = EnumProperty(
+        name="Animation Trigger", items=_TRIGGERS, options=set(),
+        get=_get_animation_trigger, set=_set_animation_trigger,
     )
     bpy.types.Object.vrml_two_sided_faces = BoolProperty(
         name="Two-Sided Faces",
@@ -481,6 +502,8 @@ def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     del bpy.types.Scene.vrml_ctr_item
     del bpy.types.Object.vrml_animation_button
+    del bpy.types.Object.vrml_animation_trigger
+    del bpy.types.Object.vrml_trigger_mode
     del bpy.types.Object.vrml_animation_toggle
     del bpy.types.Object.vrml_two_sided_faces
     for cls in reversed(classes):

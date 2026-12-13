@@ -66,6 +66,17 @@ the window to open both shutters. After the motions finish, click each
 control again to close it. Repeat in a different order and check that
 extra clicks during motion do not change the next direction.
 
+Run the hover check in a separate background process:
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python tests/blender_animation_hover_test.py
+```
+
+Pass `-- NEW_DIRECTORY` to keep Hover Cottage. In CTR, hover over the
+teal door and move away. It should open and close once. Hover over the gold
+button for two seconds to open both shutters. They should stay open until
+you leave. Move away and back mid-motion to check smooth reversal.
+
 Run the IK animation check inside Blender with:
 
 ```bash

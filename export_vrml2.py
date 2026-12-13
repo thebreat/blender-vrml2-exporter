@@ -1269,6 +1269,9 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
     """Share one TouchSensor per clickable mesh, even for several actions."""
     sensors = clicks.copy()
     buttons = set()
+    visibility = {
+        a["object"]: a["visibility_values"] for a in animations if a.get("has_visibility")
+    }
     for animation in animations:
         if animation.get("trigger") == "SCRIPT":
             continue
@@ -1276,7 +1279,16 @@ def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifier
         button = getattr(obj, "vrml_animation_button", None)
         if button is not None:
             buttons.add(button)
-        if getattr(obj, "vrml_animation_toggle", False):
+        trigger = getattr(obj, "vrml_animation_trigger", "CLICK")
+        if trigger in {"HOVER", "HOVER_TOGGLE"}:
+            target = button if button is not None else obj
+            if not all(visibility.get(target, ())):
+                raise ValueError(
+                    f"{target.name} disappears during playback. Choose a visible Animation Button "
+                    "as the hover target"
+                )
+            animation["trigger"] = trigger
+        elif trigger == "TOGGLE":
             visible = animation.get("visibility_values", (True,))
             if button is None and not (visible[0] and visible[-1]):
                 raise ValueError(
@@ -1326,6 +1338,49 @@ def _write_toggle(fw, clock_name, touch_name, index):
     return name
 
 
+def _write_hover(fw, clock_name, sensor, index, duration, reversible):
+    """Use the pointer event time to start a clock, with optional mid-run reversal."""
+    name = f"AnimationHover_{index}"
+    fw(f"DEF {name} Script {{\n")
+    fw("\teventIn SFBool over\n")
+    fw("\teventOut SFTime beginMotion\n")
+    if reversible:
+        fw("\teventIn SFTime tick\n")
+        fw("\teventOut SFTime endMotion\n")
+        fw("\teventOut SFFloat fraction_changed\n")
+        fw("\tfield SFBool inside FALSE\n")
+        fw("\tfield SFBool running FALSE\n")
+        fw("\tfield SFTime changedAt 0\n")
+        fw("\tfield SFFloat origin 0\n")
+        # Measure from the last pointer change, not the last viewer tick.
+        # An exit between ticks therefore retraces only the distance covered.
+        script = (
+            "javascript:function sample(t) { "
+            f"var delta = Math.max(0, t - changedAt) * {1.0 / duration:.12g}; "
+            "return inside ? Math.min(1, origin + delta) : Math.max(0, origin - delta); } "
+            "function over(value, t) { "
+            "if (inside == value) return; "
+            "if (running) origin = sample(t); "
+            "inside = value; changedAt = t; fraction_changed = origin; "
+            "if (!running) { running = true; beginMotion = t; } } "
+            "function tick(t) { "
+            "if (!running || t <= changedAt) return; "
+            "var p = sample(t); fraction_changed = p; "
+            "if (inside ? p >= 1 : p <= 0) { "
+            "origin = p; running = false; endMotion = t; } }"
+        )
+    else:
+        script = "javascript:function over(value, t) { if (value) beginMotion = t; }"
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {sensor}.isOver TO {name}.over\n")
+    fw(f"ROUTE {name}.beginMotion TO {clock_name}.set_startTime\n")
+    if reversible:
+        fw(f"ROUTE {clock_name}.time TO {name}.tick\n")
+        fw(f"ROUTE {name}.endMotion TO {clock_name}.set_stopTime\n")
+        return name
+    return clock_name
+
+
 def _write_transform_animations(
     fw,
     animations,
@@ -1363,10 +1418,13 @@ def _write_transform_animations(
         if start_automatically and not loop:
             fw("ROUTE AnimationOnLoad.enterTime TO AnimationClock.set_startTime\n")
 
-    toggles_by_sensor = {}
+    progress_by_control = {}
     for animation_index, animation in enumerate(animations, start=1):
         trigger = animation.get("trigger")
-        toggle_sensor = animation["touch_name"] if trigger == "TOGGLE" else None
+        control = (
+            (animation["touch_name"], trigger)
+            if trigger in {"TOGGLE", "HOVER", "HOVER_TOGGLE"} else None
+        )
         shared_clock = (loop or play_together) and not trigger
         clock_name = (
             "AnimationClock"
@@ -1374,22 +1432,31 @@ def _write_transform_animations(
             else animation.get("clock_name", f"AnimationClock_{animation_index}")
         )
         progress_source = clock_name
-        if toggle_sensor in toggles_by_sensor:
-            # All toggled parts on one button share timing and direction.
-            progress_source = toggles_by_sensor[toggle_sensor]
+        if control in progress_by_control:
+            # One button can drive several parts or have distinct click and hover actions.
+            progress_source = progress_by_control[control]
         elif not shared_clock:
             fw(f"\nDEF {clock_name} TimeSensor {{\n")
             fw(
                 "\tcycleInterval %s\n"
                 % _format_float(cycle_interval, timing_decimals)
             )
-            fw("\tloop FALSE\n")
-            # The TouchSensor or world-entry sensor supplies the current time.
-            fw("\tstartTime -1\n")
+            if trigger == "HOVER_TOGGLE":
+                # Expired on load. Keep ticking across quick reversals until
+                # the Script stops the clock at either endpoint.
+                fw("\tloop TRUE\n\tstartTime 0\n\tstopTime 1\n")
+            else:
+                fw("\tloop FALSE\n\tstartTime -1\n")
             fw("}\n")
-            if toggle_sensor:
-                progress_source = _write_toggle(fw, clock_name, toggle_sensor, animation_index)
-                toggles_by_sensor[toggle_sensor] = progress_source
+            if control:
+                sensor, mode = control
+                if mode == "TOGGLE":
+                    progress_source = _write_toggle(fw, clock_name, sensor, animation_index)
+                else:
+                    progress_source = _write_hover(
+                        fw, clock_name, sensor, animation_index, cycle_interval, mode == "HOVER_TOGGLE"
+                    )
+                progress_by_control[control] = progress_source
             elif start_automatically and not trigger:
                 fw(
                     "ROUTE AnimationOnLoad.enterTime TO "
@@ -2496,6 +2563,11 @@ def save(
         for obj in mesh_objects:
             if obj in animations_by_object:
                 continue
+            if getattr(obj, "vrml_animation_trigger", "CLICK") in {"HOVER", "HOVER_TOGGLE"}:
+                raise ValueError(
+                    f"{obj.name} has a hover trigger but no exported animation. "
+                    "Choose the trigger on the moving mesh and check the scene frame range"
+                )
             if getattr(obj, "vrml_animation_toggle", False):
                 raise ValueError(
                     f"{obj.name} has Toggle on Click but no exported animation. "

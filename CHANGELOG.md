@@ -2,6 +2,11 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.20 - 2026-12-13
+
+- Added **Play on Hover** and **Toggle on Hover**. The latter reverses from the current position when the pointer leaves or returns.
+- Combined click and hover choices in **Animation Trigger**, keeping existing click settings. Multiple parts can share a hover target, including one already used for clicks.
+
 ## 0.7.0-alpha.19 - 2026-12-13
 
 - Added **Toggle on Click** under Object Properties > VRML2 Export. Animate a door opening once; the next click plays the motion backward.

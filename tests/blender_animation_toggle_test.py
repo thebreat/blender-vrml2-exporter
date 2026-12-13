@@ -17,7 +17,6 @@ spec = importlib.util.spec_from_file_location("vrml_toggle_test", source)
 addon = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = addon
 spec.loader.exec_module(addon)
-addon.register()
 
 
 def build_cottage():
@@ -108,6 +107,7 @@ def check(folder, temp):
     scene = bpy.context.scene
     door = scene.objects["Teal door"]
     assert door.vrml_animation_toggle
+    assert door.vrml_animation_trigger == "TOGGLE"
     scene.frame_set(12, subframe=0.25)
     wrl = export(path, export_animation=True, compact_output=True)
     assert scene.frame_current == 12 and scene.frame_subframe == 0.25
@@ -159,8 +159,10 @@ def check(folder, temp):
     assert re.search(r"AnimationToggle_\d+\.fraction_changed TO VisibilityScript_", shared)
 
 
-with TemporaryDirectory() as temporary:
-    folder = Path(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else Path(temporary)
-    folder.mkdir(parents=True, exist_ok=True)
-    check(folder, Path(temporary))
-print("Toggle animation checks passed.")
+if __name__ == "__main__":
+    addon.register()
+    with TemporaryDirectory() as temporary:
+        folder = Path(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else Path(temporary)
+        folder.mkdir(parents=True, exist_ok=True)
+        check(folder, Path(temporary))
+    print("Toggle animation checks passed.")

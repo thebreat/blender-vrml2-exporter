@@ -144,7 +144,9 @@ def run(folder, temp):
     binding.target = blue
     blue.vrml_animation_toggle = True
     reject("turn off Toggle on Click")
-    blue.vrml_animation_toggle = False
+    blue.vrml_animation_trigger = "HOVER"
+    reject("change Blue ornament from hover")
+    blue.vrml_animation_trigger = "CLICK"
     binding.timer_loop_event = "bounce"
     reject("conflicting types")
     binding.timer_loop_event = ""

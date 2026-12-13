@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.19`
+- **Current package version:** `0.7.0-alpha.20`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -22,6 +22,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - Exports sampled mesh-object location, rotation, positive scale, compatible modifier deformation, all six VRML2 Material Studio fields, and render visibility through VRML animation nodes when the alpha animation option is enabled.
 - Lets a separate button or an editable CTR script play one or more Blender animations.
 - Plays an opening motion backward on the next click with **Toggle on Click**.
+- Plays a motion once on hover or reverses it when the pointer leaves.
 - Converts Blender shade smoothing to VRML `creaseAngle` values in radians.
 - Preserves Smooth by Angle thresholds such as 30°, 45°, and 90° per reusable geometry.
 - Preserves manually marked sharp edges alongside `creaseAngle` smoothing without changing the visible mesh shape.
@@ -52,13 +53,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.19.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.20.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.19.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.20.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -153,8 +154,8 @@ size. Start with 1 for the closest match to Blender.
 | **Play Animations Together** | With looping off, turn it on if one click should start all the exported animations together. Leave it off if each animated object should respond to its own click. |
 | **Start Automatically** | With looping off, turn it on if the animation should play once when the WRL opens. A click can replay it afterward. |
 | **Sample Every** | Start at **1** for one sample per Blender frame. Try **2** or **3** if the export is large, then check quick moves or bends for lost detail. The exporter always includes the final scene frame. |
-| **Animation Button** (Object Properties) | Use it when clicking one mesh should play a different mesh's animation. For example, click a switch to lift a gate. [Set up a button](#play-an-animation-with-a-button). |
-| **Toggle on Click** (Object Properties) | Use it for a door, drawer or lid that should stay open until the next click. Leave it off to replay the same motion every time. [Set up a toggle](#open-and-close-a-door). |
+| **Animation Trigger** (Object Properties) | Choose how the viewer starts the animation: click or hover, with or without reverse playback. [Compare the four choices](#choose-an-animation-trigger). |
+| **Animation Button** (Object Properties) | Pick another mesh to click or hover over. Leave it empty to use the animated mesh itself. [Set up a button](#play-an-animation-with-a-button). |
 | **Export CTR Interactive Item** | Use it for a script with buttons, timers, changing lights or words. Turn on **Export Animation** too if your item uses Blender keyframes. [Set up an interactive item](#author-a-ctr-interactive-item). |
 
 #### Placement and texture files
@@ -176,6 +177,21 @@ size. Start with 1 for the closest match to Blender.
 
 **Quick checks.** If a sign uses the wrong font, turn on **Export Static Text as Mesh** and check that the sign is only assigned to a **Text Display** if the game changes it. If an outline vanishes from one side, try the object's **Two-Sided Faces** setting. If you see triangles across an ornament's *surface*, try **Export Explicit Normals**.
 
+## Choose an animation trigger
+
+Select the **animated mesh**. Open **Object Properties > VRML2 Export > Animation Trigger**. The dropdown replaces the old **Toggle on Click** checkbox and reads that setting from existing files.
+
+| Trigger | What happens in the viewer |
+| --- | --- |
+| **Play on Click** | Click to play once. The next click after it finishes replays from the beginning. This is the default and follows your export playback settings. |
+| **Toggle on Click** | Click to open a door. It stays open until you click again to close it. |
+| **Play on Hover** | Move the pointer onto the target to play once. Moving away won't stop the motion. To replay, leave and come back after it finishes. Keyframe a return trip if you want it to end where it started. |
+| **Toggle on Hover** | Point at the target to open the shutters. Keep pointing to hold them open. Move away to reverse, even halfway through. Keyframe only the opening motion. |
+
+For hover, use **Export Animation**. No **Export CTR Interactive Item** or hand-written code is needed. The viewer must support VRML scripts and pointer hover. Choose a click option if your audience uses touchscreens.
+
+**Example: shutters.** Animate both shutters from closed to open. On each shutter, choose **Toggle on Hover** and set **Animation Button** to the same stationary switch. That way the target stays under the pointer as the shutters move. Parts with the same trigger and button share playback. Hover and toggle triggers wait for input even if other objects start automatically or loop.
+
 ## Play an animation with a button
 
 For a simple switch, you don't need a script.
@@ -191,13 +207,13 @@ Meshes assigned to a button or **Play Animation** wait for their trigger. **Loop
 ## Open and close a door
 
 1. Set the timeline to frames **1–25**. Keyframe the door closed at frame **1** and open at **25**. Stop there. If you keyframe it closed again, it will close on the first click.
-2. Select the **moving door mesh**. In **Object Properties > VRML2 Export**, enable **Toggle on Click**. Leave **Animation Button** empty to click the door itself. If the door moves out of reach or disappears, pick a visible switch as its button.
+2. Select the **moving door mesh**. In **Object Properties > VRML2 Export > Animation Trigger**, choose **Toggle on Click**. Leave **Animation Button** empty to click the door itself. If the door moves out of reach or disappears, pick a visible switch as its button.
 3. Save the .blend. Choose **File > Export > VRML2 (.wrl)** and turn on **Export Animation**. No Game Script or **Export CTR Interactive Item** is needed for this door.
 4. In the viewer, click to open. Wait for the motion to finish, then click to close. Clicks during motion are ignored. The Blender timeline still shows just the opening motion.
 
 For a pair of shutters, enable **Toggle on Click** on both moving parts and pick the same **Animation Button** on each. They share one clock and reverse together. Use different buttons for independent controls.
 
-Toggles wait for a click even when **Loop Animation**, **Start Automatically** or **Play Animations Together** is on for the rest of the scene. Choose either **Toggle on Click** or a scripted **Play Animation** binding for a given mesh. The exporter generates a short script to reverse playback, so the viewer must allow VRML scripts.
+For a scripted **Play Animation** binding, leave the mesh on **Play on Click** with **Animation Button** empty. The game script then decides when to play it. The exporter generates a short script to reverse playback for toggles, so the viewer must allow VRML scripts.
 
 ## Author a CTR interactive item
 
