@@ -2,6 +2,11 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.23 - 2026-12-13
+
+- Added optional Animation Optimization. Exact removes redundant samples; Balanced and Smaller File can also simplify deformation, including IK.
+- Preserved endpoints and shared sample times across material regions. Off keeps the previous sampling behavior.
+
 ## 0.7.0-alpha.22 - 2026-12-13
 
 - Added per-mesh **Playback Speed** and **Start Delay (Seconds)**. Existing projects default to normal speed with no wait.

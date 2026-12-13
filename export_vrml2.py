@@ -13,6 +13,7 @@ import math
 import os
 import stat
 import tempfile
+from array import array
 from contextlib import contextmanager
 
 import bmesh
@@ -1277,22 +1278,96 @@ def _scale_animation_decimal_places(scales, requested, maximum=9):
 def _coordinate_animation_decimal_places(point_frames, requested, maximum=9):
     """Keep every genuinely changing animated coordinate from rounding away."""
     for decimals in range(requested, maximum + 1):
-        formatted = [
-            tuple(_format_float(component, decimals) for component in points)
-            for points in point_frames
-        ]
+        unit = 10 ** -decimals
         collapsed_change = any(
-            abs(current[component] - previous[component]) > 1.0e-9
-            and formatted[index][component] == formatted[index - 1][component]
-            for index, (previous, current) in enumerate(
-                zip(point_frames, point_frames[1:]),
-                start=1,
-            )
-            for component in range(len(current))
+            1.0e-9 < abs(b - a) <= unit and _format_float(a, decimals) == _format_float(b, decimals)
+            for previous, current in zip(point_frames, point_frames[1:])
+            for a, b in zip(previous, current)
         )
         if not collapsed_change:
             return decimals
     return maximum
+
+
+def _units(value, decimals):
+    """Integer units of the printed decimal, avoiding approximate slope comparisons."""
+    return int(f"{value:.{decimals}f}".replace(".", ""))
+
+
+def _exact_keys(times, rows, holds_only=False):
+    """Keep direction/speed changes. Stream large coordinate rows three at a time."""
+    if len(times) < 3 or any(a >= b for a, b in zip(times, times[1:])):
+        return range(len(times))
+    rows = iter(rows)
+    a, b = next(rows), next(rows)
+    keep = [0]
+    for i, c in enumerate(rows, 1):
+        if holds_only:
+            redundant = a == b == c
+        else:
+            left, right = times[i] - times[i - 1], times[i + 1] - times[i]
+            redundant = all((y - x) * right == (z - y) * left for x, y, z in zip(a, b, c))
+        if not redundant:
+            keep.append(i)
+        a, b = b, c
+    keep.append(len(times) - 1)
+    return keep
+
+
+def _mesh_keys(times, channels, precision, mode):
+    """Choose common frames for every material so a shared seam stays together."""
+    if mode == "OFF" or len(times) < 3 or not channels:
+        return range(len(times))
+    if any(a >= b for a, b in zip(times, times[1:])):
+        return range(len(times))
+    if mode == "EXACT":
+        return _exact_keys(times, (
+            tuple(_units(v, precision[slot]) for slot, values in channels.items() for v in values[i])
+            for i in range(len(times))
+        ))
+
+    # Compare against the actual WRL samples, including coordinate and time rounding.
+    frames = [
+        array("d", (round(v, precision[slot]) for slot, values in channels.items() for v in values[i]))
+        for i in range(len(times))
+    ]
+    first = frames[0]
+    if not first:
+        return range(len(times))
+    size = max(max(first[axis::3]) - min(first[axis::3]) for axis in range(3))
+    # Cap the tolerance for tiny movements on a much larger object.
+    motion = max(abs(x - y) for row in frames for x, y in zip(row, first))
+    limit = min(size * (0.0025 if mode == "BALANCED" else 0.005), motion * 0.01)
+    keep = {0, len(times) - 1}
+    for i in range(1, len(times) - 1):
+        if (frames[i - 1] == frames[i]) != (frames[i] == frames[i + 1]):
+            keep.add(i)  # Both ends of every pause.
+    anchors = sorted(keep)
+    pending = list(zip(anchors, anchors[1:]))
+    while pending:
+        lo, hi = pending.pop()
+        if hi - lo < 2:
+            continue
+        start, end = frames[lo], frames[hi]
+        worst, split = limit * limit, None
+        for i in range(lo + 1, hi):
+            weight = (times[i] - times[lo]) / (times[hi] - times[lo])
+            row = frames[i]
+            for j in range(0, len(row), 3):
+                dx = row[j] - (start[j] + weight * (end[j] - start[j]))
+                dy = row[j + 1] - (start[j + 1] + weight * (end[j + 1] - start[j + 1]))
+                dz = row[j + 2] - (start[j + 2] + weight * (end[j + 2] - start[j + 2]))
+                error = dx * dx + dy * dy + dz * dz
+                if error > worst:
+                    worst, split = error, i
+        if split is not None:
+            # Avoid quadratic rescanning of long, alternating tracks. Both
+            # halves are checked again, so the same error bound still holds.
+            if hi - lo > 64 and min(split - lo, hi - split) < (hi - lo) // 8:
+                split = (lo + hi) // 2
+            keep.add(split)
+            pending.extend(((lo, split), (split, hi)))
+    return sorted(keep)
 
 
 @contextmanager
@@ -1471,6 +1546,7 @@ def _write_transform_animations(
     decimal_places,
     play_together=False,
     start_automatically=False,
+    optimization="OFF",
 ):
     """Write looping, shared-click, or independent animation clocks."""
     if not animations:
@@ -1563,6 +1639,21 @@ def _write_transform_animations(
             elif (start_automatically and not trigger) or (trigger == "LOOP" and delay):
                 fw(f"ROUTE AnimationOnLoad.enterTime TO {start_input}\n")
 
+        fractions = animation["fractions"]
+        times = fractions if optimization == "OFF" else [_units(f, timing_decimals) for f in fractions]
+
+        def write_keys(values, decimals, holds_only=False, indices=None):
+            if indices is None:
+                indices = range(len(times))
+                if optimization != "OFF":
+                    rows = (tuple(_units(v, decimals) for v in row) for row in values)
+                    indices = _exact_keys(times, rows, holds_only)
+            fw("\tkey [ ")
+            for i in indices:
+                fw(f"{_format_float(fractions[i], timing_decimals)} ")
+            fw("]\n")
+            return indices
+
         if animation["has_translation"]:
             value_decimals = _animation_decimal_places(
                 animation["translation_deltas"],
@@ -1572,12 +1663,10 @@ def _write_transform_animations(
                 f"\nDEF {animation['location_interpolator_name']} "
                 "PositionInterpolator {\n"
             )
-            fw("\tkey [ ")
-            for fraction in animation["fractions"]:
-                fw(f"{_format_float(fraction, timing_decimals)} ")
-            fw("]\n")
+            indices = write_keys(animation["translation_deltas"], value_decimals)
             fw("\tkeyValue [ ")
-            for delta in animation["translation_deltas"]:
+            for i in indices:
+                delta = animation["translation_deltas"][i]
                 fw(
                     "%s %s %s "
                     % tuple(
@@ -1605,12 +1694,10 @@ def _write_transform_animations(
                 f"\nDEF {animation['rotation_interpolator_name']} "
                 "OrientationInterpolator {\n"
             )
-            fw("\tkey [ ")
-            for fraction in animation["fractions"]:
-                fw(f"{_format_float(fraction, timing_decimals)} ")
-            fw("]\n")
+            indices = write_keys(animation["rotation_deltas"], rotation_decimals, holds_only=True)
             fw("\tkeyValue [ ")
-            for rotation in animation["rotation_deltas"]:
+            for i in indices:
+                rotation = animation["rotation_deltas"][i]
                 fw(
                     "%s %s %s %s "
                     % tuple(
@@ -1638,12 +1725,10 @@ def _write_transform_animations(
                 f"\nDEF {animation['scale_interpolator_name']} "
                 "PositionInterpolator {\n"
             )
-            fw("\tkey [ ")
-            for fraction in animation["fractions"]:
-                fw(f"{_format_float(fraction, timing_decimals)} ")
-            fw("]\n")
+            indices = write_keys(animation["scale_ratios"], scale_decimals)
             fw("\tkeyValue [ ")
-            for scale in animation["scale_ratios"]:
+            for i in indices:
+                scale = animation["scale_ratios"][i]
                 fw(
                     "%s %s %s "
                     % tuple(
@@ -1665,6 +1750,11 @@ def _write_transform_animations(
         coordinate_channels = animation.get("coordinate_values_by_index")
         if coordinate_channels is None and animation.get("has_coordinates", False):
             coordinate_channels = {0: animation["coordinate_values"]}
+        precision = {
+            slot: _coordinate_animation_decimal_places(values, decimal_places)
+            for slot, values in (coordinate_channels or {}).items()
+        }
+        mesh_indices = _mesh_keys(times, coordinate_channels, precision, optimization)
         for material_index, coordinate_values in (coordinate_channels or {}).items():
             coordinate_name = animation.get("coordinate_names", {}).get(
                 material_index,
@@ -1673,21 +1763,15 @@ def _write_transform_animations(
             interpolator_name = animation.get(
                 "coordinate_interpolator_names", {}
             ).get(material_index, animation.get("coordinate_interpolator_name"))
-            coordinate_decimals = _coordinate_animation_decimal_places(
-                coordinate_values,
-                decimal_places,
-            )
+            coordinate_decimals = precision[material_index]
             fw(
                 f"\nDEF {interpolator_name} "
                 "CoordinateInterpolator {\n"
             )
-            fw("\tkey [ ")
-            for fraction in animation["fractions"]:
-                fw(f"{_format_float(fraction, timing_decimals)} ")
-            fw("]\n")
+            write_keys(coordinate_values, coordinate_decimals, indices=mesh_indices)
             fw("\tkeyValue [ ")
-            for points in coordinate_values:
-                for component in points:
+            for i in mesh_indices:
+                for component in coordinate_values[i]:
                     fw(f"{_format_float(component, coordinate_decimals)} ")
             fw("]\n")
             fw("}\n")
@@ -1713,12 +1797,10 @@ def _write_transform_animations(
                 color_decimals = _animation_decimal_places(values, decimal_places)
                 interpolator_name = interpolator_names[field]
                 fw(f"\nDEF {interpolator_name} ColorInterpolator {{\n")
-                fw("\tkey [ ")
-                for fraction in animation["fractions"]:
-                    fw(f"{_format_float(fraction, timing_decimals)} ")
-                fw("]\n")
+                indices = write_keys(values, color_decimals, holds_only=True)
                 fw("\tkeyValue [ ")
-                for color in values:
+                for i in indices:
+                    color = values[i]
                     fw(
                         "%s %s %s "
                         % tuple(
@@ -1748,13 +1830,10 @@ def _write_transform_animations(
                 )
                 interpolator_name = interpolator_names[field]
                 fw(f"\nDEF {interpolator_name} ScalarInterpolator {{\n")
-                fw("\tkey [ ")
-                for fraction in animation["fractions"]:
-                    fw(f"{_format_float(fraction, timing_decimals)} ")
-                fw("]\n")
+                indices = write_keys(scalar_frames, value_decimals)
                 fw("\tkeyValue [ ")
-                for value in values:
-                    fw(f"{_format_float(value, value_decimals)} ")
+                for i in indices:
+                    fw(f"{_format_float(values[i], value_decimals)} ")
                 fw("]\n")
                 fw("}\n")
                 fw(
@@ -1771,12 +1850,17 @@ def _write_transform_animations(
             fw("\teventIn SFFloat set_fraction\n")
             fw("\teventOut SFInt32 choice_changed\n")
             fw("\tfield MFFloat key [ ")
-            for fraction in animation["fractions"]:
-                fw(f"{_format_float(fraction, timing_decimals)} ")
+            visible = animation["visibility_values"]
+            indices = [
+                i for i in range(len(times)) if optimization == "OFF"
+                or i in (0, len(times) - 1) or visible[i] != visible[i - 1]
+            ]
+            for i in indices:
+                fw(f"{_format_float(fractions[i], timing_decimals)} ")
             fw("]\n")
             fw("\tfield MFInt32 keyValue [ ")
-            for visible in animation["visibility_values"]:
-                fw("0 " if visible else "-1 ")
+            for i in indices:
+                fw("0 " if visible[i] else "-1 ")
             fw("]\n")
             script = (
                 "javascript:function set_fraction(value) { "
@@ -2473,6 +2557,7 @@ def save(
     export_interactive=False,
     export_static_text_as_mesh=False,
     export_normals=False,
+    animation_optimization="OFF",
 ):
     """Export objects from the current context to a VRML 2.0 file."""
     if global_matrix is None:
@@ -2494,6 +2579,8 @@ def save(
         raise ValueError("Decimal places must be between 0 and 9")
     if animation_frame_step < 1:
         raise ValueError("Animation frame step must be at least 1")
+    if animation_optimization not in {"OFF", "EXACT", "BALANCED", "SMALL"}:
+        raise ValueError("Unknown animation optimization mode")
 
     if not mesh_objects and not static_text_objects and not export_interactive:
         operator.report({"WARNING"}, "No mesh objects or enabled static text were available to export")
@@ -2777,6 +2864,7 @@ def save(
             decimal_places,
             animation_play_together,
             animation_start_automatically,
+            animation_optimization,
         )
 
     if geometry_cache is not None:

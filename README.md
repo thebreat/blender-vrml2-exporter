@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.22`
+- **Current package version:** `0.7.0-alpha.23`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -55,13 +55,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.22.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.23.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.22.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.23.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -125,6 +125,19 @@ movement sampled from the rig; the IK target and bones remain in the Blender
 project. **Sample Every** controls the tradeoff between motion detail and file
 size. Start with 1 for the closest match to Blender.
 
+### Make an animated file smaller
+
+If a bending arm or IK rig makes your WRL large, try **Export Animation → Animation Optimization → Balanced**. Keep **Sample Every** at **1** first. The exporter checks the sampled motion, keeping more poses where the movement changes quickly. Your Blender keyframes stay editable.
+
+| Choice | When to use it |
+| --- | --- |
+| **Off** | Default. Keep every sampled pose, including pauses. Use this as your comparison file. |
+| **Exact** | Remove redundant holds and straight-line changes the viewer can reproduce from the written numbers. A bend that changes every frame may stay the same size. |
+| **Balanced** | Also simplify bending, shape keys and other mesh deformation. Allow up to 0.25% of the mesh's starting size. |
+| **Smaller File** | Allow up to 0.5% for deformation. Check hands touching objects, feet on the ground and other tight fits in the viewer. |
+
+Those percentages measure the largest vertex difference at sampled times compared with **Off** at the same export settings. Size means the longest side of the first exported pose's bounding box, before any separate animated transform. Frames skipped by **Sample Every** aren't measured. All material regions on a deforming mesh keep the same sample times. The first and last poses are always kept.
+
 ### Export options
 
 #### What gets exported
@@ -156,6 +169,7 @@ size. Start with 1 for the closest match to Blender.
 | **Play Animations Together** | With looping off, start the default click animations together. Shorter ones finish first. Wait until the longest finishes before replaying the group. |
 | **Start Automatically** | With looping off, turn it on if the animation should play once when the WRL opens. A click can replay it afterward. |
 | **Sample Every** | Start at **1** for one sample per Blender frame. Try **2** or **3** if the export is large, then check quick moves or bends for lost detail. Each range includes its first and last frames. |
+| **Animation Optimization** | Try **Exact** to remove redundant samples, or **Balanced** for a large IK export. [Compare the choices](#make-an-animated-file-smaller). |
 | **Animation Trigger** (Object Properties) | Choose click, hover or continuous playback. [Compare the choices](#choose-an-animation-trigger). |
 | **Custom Frame Range** (Object Properties) | Use **Start** and **End** to skip unrelated parts of the timeline. Leave it off to use the whole scene range. [See the windmill example](#give-each-part-its-own-frames). |
 | **Animation Button** (Object Properties) | Pick another mesh to click or hover over. Leave it empty to use the animated mesh itself. [Set up a button](#play-an-animation-with-a-button). |

@@ -116,6 +116,7 @@ assert package.ExportVRML.__annotations__['animation_loop']['default'] is False
 assert package.ExportVRML.__annotations__['animation_play_together']['default'] is False
 assert package.ExportVRML.__annotations__['animation_start_automatically']['default'] is False
 assert package.ExportVRML.__annotations__['animation_frame_step']['default'] == 1
+assert package.ExportVRML.__annotations__['animation_optimization']['default'] == 'OFF'
 assert package.ExportVRML.__annotations__['decimal_places']['default'] == 6
 assert package.ExportVRML.__annotations__['deduplicate_uvs']['default'] is True
 assert package.ExportVRML.__annotations__['include_object_comments']['default'] is True
@@ -136,6 +137,25 @@ assert writer._format_float(-0.0001, 3) == '0'
 assert writer._format_float(1.23456, 3) == '1.235'
 assert writer._animation_frames(1, 25, 12) == (1, 13, 25)
 assert writer._animation_frames(1, 24, 10) == (1, 11, 21, 24)
+
+# Printed times can be uneven when the last frame is not a multiple of the step.
+assert writer._exact_keys([0, 4, 8, 10], [(0,), (4,), (8,), (10,)]) == [0, 3]
+assert writer._exact_keys([0, 4, 8, 10], [(0,), (4,), (8,), (12,)]) == [0, 2, 3]
+assert writer._exact_keys([0, 1, 2], [(0,), (1,), (2,)], holds_only=True) == [0, 1, 2]
+assert list(writer._exact_keys([0, 0, 1], [(0,), (0,), (0,)])) == [0, 1, 2]
+
+
+def moving_points(xs):
+    return [(x, 0, 0, 10, 0, 0) for x in xs]
+
+
+for mode in ('EXACT', 'BALANCED', 'SMALL'):
+    points = {0: moving_points([0, 1, 2, 3, 4]), 1: moving_points([0, 1, 2, 1, 0])}
+    assert writer._mesh_keys(range(5), points, {0: 6, 1: 6}, mode) == [0, 2, 4]
+    points = {0: moving_points([0, 1, 1, 1, 2])}
+    assert writer._mesh_keys(range(5), points, {0: 6}, mode) == [0, 1, 3, 4]
+    points = {0: moving_points([0, .0001, 0])}
+    assert writer._mesh_keys(range(3), points, {0: 6}, mode) == [0, 1, 2]
 
 animation_buffer = io.StringIO()
 writer._write_transform_animations(

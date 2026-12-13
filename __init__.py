@@ -131,6 +131,18 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         default=1,
     )
 
+    animation_optimization: EnumProperty(
+        name="Animation Optimization",
+        description="Reduce animation data in the exported file without editing Blender keyframes",
+        items=(
+            ("OFF", "Off", "Keep every sample, as in previous versions"),
+            ("EXACT", "Exact", "Remove redundant samples without changing the motion described by the exported numbers"),
+            ("BALANCED", "Balanced", "Also simplify mesh bending, including IK, within 0.25% of the mesh size"),
+            ("SMALL", "Smaller File", "Allow up to 0.5% for mesh bending. Check small details and contact points"),
+        ),
+        default="OFF",
+    )
+
     geometry_reuse: EnumProperty(
         name="Geometry Reuse",
         description="Choose which mesh objects may share VRML DEF/USE geometry",
@@ -291,6 +303,8 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         animation_row.active = self.export_animation
         animation_row.prop(self, "animation_loop")
         animation_row.prop(self, "animation_frame_step")
+        if self.export_animation:
+            layout.prop(self, "animation_optimization")
 
         together_row = layout.row()
         together_row.active = self.export_animation and not self.animation_loop

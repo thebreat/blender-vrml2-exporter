@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import re
 import sys
 import tempfile
@@ -33,6 +34,39 @@ def load_extension():
 class Operator:
     def report(self, _levels, message):
         self.message = message
+
+
+def tracks(text):
+    result = []
+    for keys, values in re.findall(
+        r"CoordinateInterpolator \{\s*key \[([^\]]+)\]\s*keyValue \[([^\]]+)\]", text
+    ):
+        times = list(map(float, keys.split()))
+        numbers = list(map(float, values.split()))
+        stride, extra = divmod(len(numbers), len(times))
+        assert not extra and stride and not stride % 3
+        assert times[0] == 0 and times[-1] == 1 and times == sorted(set(times))
+        result.append((times, [numbers[i:i+stride] for i in range(0, len(numbers), stride)]))
+    assert len(result) == 2 and result[0][0] == result[1][0]
+    return result
+
+
+def check_motion(reference, reduced, tolerance):
+    # Independently reconstruct every original sample from the printed WRL.
+    first = reference[0][1][0] + reference[1][1][0]
+    size = max(max(first[d::3]) - min(first[d::3]) for d in range(3))
+    worst = 0
+    for (original_times, original), (times, frames) in zip(reference, reduced):
+        assert frames[0] == original[0] and frames[-1] == original[-1]
+        for t, source in zip(original_times, original):
+            j = next(i for i in range(1, len(times)) if times[i] >= t)
+            fraction = (t - times[j-1]) / (times[j] - times[j-1])
+            interpolated = [a + fraction * (b-a) for a, b in zip(frames[j-1], frames[j])]
+            assert len(source) == len(interpolated)
+            for k in range(0, len(source), 3):
+                worst = max(worst, math.dist(source[k:k+3], interpolated[k:k+3]))
+    assert worst <= size * tolerance + 1e-9, worst
+    return worst / size
 
 
 def main():
@@ -179,6 +213,40 @@ def main():
                 )
             )
         assert "ROUTE AnimationTouch_1.touchTime TO AnimationClock_1.set_startTime" in wrl
+        extension.register()
+        try:
+            sub = mesh_obj.modifiers.new("Dense IK", "SUBSURF")
+            sub.subdivision_type = "SIMPLE"
+            sub.levels = 3
+            mesh_obj.vrml_animation_trigger = "TOGGLE"
+            mesh_obj.vrml_two_sided_faces = True
+            scene.frame_set(1)
+            folder = Path(temporary)
+            if len(example_paths) > 1:
+                folder = Path(example_paths[1])
+                folder.mkdir(parents=True, exist_ok=False)
+                bpy.ops.wm.save_as_mainfile(filepath=str(folder / "IK Bend.blend"))
+            scene.frame_set(9, subframe=0.25)
+            for mode, tolerance in (("OFF", 0), ("EXACT", 0), ("BALANCED", 0.0025), ("SMALL", 0.005)):
+                path = (folder if mode != "EXACT" else Path(temporary)) / f"IK Bend {mode}.wrl"
+                assert bpy.ops.export_scene.vrml2(
+                    filepath=str(path), export_animation=True, animation_optimization=mode,
+                    compact_output=True, color_type="MATERIAL", axis_forward="-Z",
+                ) == {"FINISHED"}
+                assert scene.frame_current == 9 and scene.frame_subframe == 0.25
+                text = path.read_text()
+                current = tracks(text)
+                if mode == "OFF":
+                    original, reference = text, current
+                else:
+                    assert text.partition("# Transform animation")[0] == original.partition("# Transform animation")[0]
+                    assert text.count("ROUTE ") == original.count("ROUTE ")
+                    if tolerance:
+                        assert len(text) < len(original)
+                error = check_motion(reference, current, tolerance)
+                print(f"{mode}: {len(text)} bytes, {len(current[0][0])} keys, max error {error:.5%}")
+        finally:
+            extension.unregister()
     print("Blender IK animation integration test passed.")
 
 

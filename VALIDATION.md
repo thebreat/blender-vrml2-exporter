@@ -112,6 +112,13 @@ This creates a real two bone IK chain, animates its target, and checks that both
 material regions receive coordinate animation on the same click clock. Pass a
 Blender file path after `--` to save the test scene as a reusable example.
 
+The same check also subdivides the mesh, exports all four optimization modes
+and reconstructs each original sample from the WRL to measure the maximum
+vertex error. Pass a second argument after the example file path to keep
+the denser Blender scene and comparison WRLs in a new directory. In CTR,
+click the red or yellow section to bend and click again to return. Compare
+the join, tip and turnaround in Off, Balanced and Smaller File.
+
 The coordinate-animation coverage also combines an animated Displace modifier
 with Material Studio animation on the same object.
 
