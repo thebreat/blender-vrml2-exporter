@@ -436,6 +436,8 @@ class VRML_PT_object_export(bpy.types.Panel):
             self.layout.prop(context.object, "vrml_animation_trigger")
             if context.object.vrml_animation_trigger != "LOOP" or context.object.vrml_animation_button:
                 self.layout.prop(context.object, "vrml_animation_button")
+            self.layout.prop(context.object, "vrml_animation_speed")
+            self.layout.prop(context.object, "vrml_animation_delay")
             self.layout.prop(context.object, "vrml_custom_frame_range")
             if context.object.vrml_custom_frame_range:
                 row = self.layout.row(align=True)
@@ -498,7 +500,17 @@ def register():
     )
     bpy.types.Object.vrml_custom_frame_range = BoolProperty(
         name="Custom Frame Range", default=False, options=set(),
-        description="Export just this mesh's chosen frames. Playback starts from its Start pose without a delay",
+        description="Export just this mesh's chosen frames, beginning at the Start pose",
+    )
+    bpy.types.Object.vrml_animation_speed = FloatProperty(
+        name="Playback Speed", default=1.0, min=0.01, max=100.0,
+        soft_min=0.1, soft_max=4.0, precision=2, options=set(),
+        description="1 matches Blender, 2 plays twice as fast, 0.5 plays at half speed. Does not change keyframes",
+    )
+    bpy.types.Object.vrml_animation_delay = FloatProperty(
+        name="Start Delay (Seconds)", default=0.0, min=0.0, max=3600.0,
+        soft_max=10.0, precision=3, options=set(),
+        description="Wait after the trigger before moving. Loops wait only once. Toggle on Hover waits for the pointer to stay over the target",
     )
     bpy.types.Object.vrml_frame_start = IntProperty(
         name="Start", default=1, min=0, max=1048574, options=set(),
@@ -524,6 +536,8 @@ def unregister():
     del bpy.types.Scene.vrml_ctr_item
     del bpy.types.Object.vrml_animation_button
     del bpy.types.Object.vrml_animation_trigger
+    del bpy.types.Object.vrml_animation_speed
+    del bpy.types.Object.vrml_animation_delay
     del bpy.types.Object.vrml_custom_frame_range
     del bpy.types.Object.vrml_frame_start
     del bpy.types.Object.vrml_frame_end

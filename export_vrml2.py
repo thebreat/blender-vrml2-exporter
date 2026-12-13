@@ -1360,7 +1360,41 @@ def _animation_sensors(scene, animations, mesh_objects, clicks, loop, use_mesh_m
     return sensors
 
 
-def _write_toggle(fw, clock_name, touch_name, index):
+def _write_delay(fw, clock_name, delay, scripted=False):
+    """Return the SFTime input for this clock, optionally via a one-shot wait."""
+    if not delay:
+        return f"{clock_name}.set_startTime"
+    gate = clock_name + "Delay"
+    timer = clock_name + "Wait"
+    fw(f"DEF {timer} TimeSensor {{ cycleInterval {delay:.9g} loop FALSE startTime -1 }}\n")
+    fw(f"DEF {gate} Script {{\n")
+    fw("\teventIn SFTime request\n\teventIn SFBool waitingChanged\n")
+    fw("\teventIn SFBool playingChanged\n")
+    fw("\teventOut SFTime waitFrom\n\teventOut SFTime beginMotion\n")
+    fw("\tfield SFBool pending FALSE\n\tfield SFBool playing FALSE\n")
+    # A wait is separate from playback: the last pose is held, not reset,
+    # and a repeating animation never includes the wait in its cycle.
+    script = (
+        "javascript:function request(t) { "
+        "if (!pending && !playing) { pending = true; waitFrom = t; } } "
+        "function waitingChanged(active, t) { "
+        "if (!active && pending) { pending = false; beginMotion = t; } } "
+        "function playingChanged(active) { playing = active; }"
+    )
+    if scripted:
+        fw("\teventIn SFTime cancel\n\teventOut SFTime cancelWait\n")
+        script += " function cancel(t) { if (pending) { pending = false; cancelWait = t; } }"
+    fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
+    fw(f"ROUTE {gate}.waitFrom TO {timer}.set_startTime\n")
+    fw(f"ROUTE {timer}.isActive TO {gate}.waitingChanged\n")
+    fw(f"ROUTE {gate}.beginMotion TO {clock_name}.set_startTime\n")
+    fw(f"ROUTE {clock_name}.isActive TO {gate}.playingChanged\n")
+    if scripted:
+        fw(f"ROUTE {gate}.cancelWait TO {timer}.set_stopTime\n")
+    return f"{gate}.request"
+
+
+def _write_toggle(fw, clock_name, touch_name, index, start_input):
     """Reverse progress, not the key arrays. Only a completed run flips direction."""
     name = f"AnimationToggle_{index}"
     # The TimeSensor ignores start requests while active. Don't count clicks
@@ -1378,12 +1412,12 @@ def _write_toggle(fw, clock_name, touch_name, index):
     fw("\tfield SFBool backwards FALSE\n")
     fw("\tfield SFBool finished FALSE\n")
     fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
-    fw(f"ROUTE {touch_name}.touchTime TO {clock_name}.set_startTime\n")
+    fw(f"ROUTE {touch_name}.touchTime TO {start_input}\n")
     fw(f"ROUTE {clock_name}.fraction_changed TO {name}.tick\n")
     return name
 
 
-def _write_hover(fw, clock_name, sensor, index, duration, reversible):
+def _write_hover(fw, clock_name, sensor, index, duration, reversible, start_input, delay):
     """Use the pointer event time to start a clock, with optional mid-run reversal."""
     name = f"AnimationHover_{index}"
     fw(f"DEF {name} Script {{\n")
@@ -1399,6 +1433,9 @@ def _write_hover(fw, clock_name, sensor, index, duration, reversible):
         fw("\tfield SFFloat origin 0\n")
         # Measure from the last pointer change, not the last viewer tick.
         # An exit between ticks therefore retraces only the distance covered.
+        # A brief pass over the target must not open it after the pointer
+        # has left. Only wait when entering from the fully closed position.
+        start = f"(value && origin == 0 ? t + {delay:.9g} : t)" if delay else "t"
         script = (
             "javascript:function sample(t) { "
             f"var delta = Math.max(0, t - changedAt) * {1.0 / duration:.12g}; "
@@ -1406,7 +1443,7 @@ def _write_hover(fw, clock_name, sensor, index, duration, reversible):
             "function over(value, t) { "
             "if (inside == value) return; "
             "if (running) origin = sample(t); "
-            "inside = value; changedAt = t; fraction_changed = origin; "
+            f"inside = value; changedAt = {start}; fraction_changed = origin; "
             "if (!running) { running = true; beginMotion = t; } } "
             "function tick(t) { "
             "if (!running || t <= changedAt) return; "
@@ -1418,7 +1455,7 @@ def _write_hover(fw, clock_name, sensor, index, duration, reversible):
         script = "javascript:function over(value, t) { if (value) beginMotion = t; }"
     fw(f"\turl [ {_vrml_quote(script)} ]\n}}\n")
     fw(f"ROUTE {sensor}.isOver TO {name}.over\n")
-    fw(f"ROUTE {name}.beginMotion TO {clock_name}.set_startTime\n")
+    fw(f"ROUTE {name}.beginMotion TO {start_input}\n")
     if reversible:
         fw(f"ROUTE {clock_name}.time TO {name}.tick\n")
         fw(f"ROUTE {name}.endMotion TO {clock_name}.set_stopTime\n")
@@ -1443,44 +1480,52 @@ def _write_transform_animations(
     fw("\n# Transform animation\n")
     # Explicit buttons and game events always have their own stopped clocks.
     has_default = any(not a.get("trigger") for a in animations)
-    if has_default and start_automatically and not loop:
-        # A one-shot TimeSensor with startTime 0 has already expired by the
-        # time a VRML world loads. The ProximitySensor emits the viewer's
-        # actual entry time once it enters this world-enclosing region.
+    delayed_loop = any(
+        a.get("start_delay") and (a.get("trigger") == "LOOP" or (loop and not a.get("trigger")))
+        for a in animations
+    )
+    if delayed_loop or (has_default and start_automatically and not loop):
+        # Use actual viewer entry time for one-shots and delayed loops.
         fw("DEF AnimationOnLoad ProximitySensor {\n")
         fw("\tsize 1000000000 1000000000 1000000000\n")
         fw("}\n")
-    # A synchronized click starts every duration together. Shorter motions
-    # finish first rather than stretching to match the longest animation.
+    # One synchronized click triggers all timing groups. Share a clock only
+    # when both the duration and wait match.
     shared_clocks = {}
     if loop or play_together:
         for animation in animations:
             if not animation.get("trigger"):
-                interval = animation.get("cycle_interval", cycle_interval)
-                if interval not in shared_clocks:
+                timing = (animation.get("cycle_interval", cycle_interval), animation.get("start_delay", 0))
+                if timing not in shared_clocks:
                     suffix = f"Group_{len(shared_clocks) + 1}" if shared_clocks else ""
-                    shared_clocks[interval] = "AnimationClock" + suffix
-    for interval, name in shared_clocks.items():
+                    shared_clocks[timing] = "AnimationClock" + suffix
+    shared_inputs = []
+    for (interval, delay), name in shared_clocks.items():
         fw(f"DEF {name} TimeSensor {{\n")
         fw(f"\tcycleInterval {_format_float(interval, timing_decimals)}\n")
         fw(f"\tloop {'TRUE' if loop else 'FALSE'}\n")
         if not loop:
             fw("\tstartTime -1\n")
+        elif delay:
+            fw("\tstartTime 0\n\tstopTime 1\n")
         fw("}\n")
-        if start_automatically and not loop:
-            fw(f"ROUTE AnimationOnLoad.enterTime TO {name}.set_startTime\n")
+        start_input = _write_delay(fw, name, delay)
+        shared_inputs.append(start_input)
+        if (start_automatically and not loop) or (loop and delay):
+            fw(f"ROUTE AnimationOnLoad.enterTime TO {start_input}\n")
 
     progress_by_control = {}
     for animation_index, animation in enumerate(animations, start=1):
         trigger = animation.get("trigger")
         interval = animation.get("cycle_interval", cycle_interval)
+        delay = animation.get("start_delay", 0)
         control = (
-            (animation["touch_name"], trigger, interval)
+            (animation["touch_name"], trigger, interval, delay)
             if trigger in {"TOGGLE", "HOVER", "HOVER_TOGGLE"} else None
         )
         shared_clock = (loop or play_together) and not trigger
         clock_name = (
-            shared_clocks[interval]
+            shared_clocks[interval, delay]
             if shared_clock
             else animation.get("clock_name", f"AnimationClock_{animation_index}")
         )
@@ -1494,29 +1539,29 @@ def _write_transform_animations(
                 "\tcycleInterval %s\n"
                 % _format_float(interval, timing_decimals)
             )
-            if trigger == "LOOP":
+            if trigger == "LOOP" and not delay:
                 fw("\tloop TRUE\n")
-            elif trigger == "HOVER_TOGGLE":
-                # Expired on load. Keep ticking across quick reversals until
-                # the Script stops the clock at either endpoint.
+            elif trigger in {"HOVER_TOGGLE", "LOOP"}:
+                # Expired on load until the pointer or startup delay triggers it.
                 fw("\tloop TRUE\n\tstartTime 0\n\tstopTime 1\n")
             else:
                 fw("\tloop FALSE\n\tstartTime -1\n")
             fw("}\n")
+            start_input = _write_delay(
+                fw, clock_name, 0 if trigger == "HOVER_TOGGLE" else delay, trigger == "SCRIPT"
+            )
             if control:
-                sensor, mode, _ = control
-                if mode == "TOGGLE":
-                    progress_source = _write_toggle(fw, clock_name, sensor, animation_index)
+                sensor = animation["touch_name"]
+                if trigger == "TOGGLE":
+                    progress_source = _write_toggle(fw, clock_name, sensor, animation_index, start_input)
                 else:
                     progress_source = _write_hover(
-                        fw, clock_name, sensor, animation_index, interval, mode == "HOVER_TOGGLE"
+                        fw, clock_name, sensor, animation_index, interval, trigger == "HOVER_TOGGLE",
+                        start_input, delay,
                     )
                 progress_by_control[control] = progress_source
-            elif start_automatically and not trigger:
-                fw(
-                    "ROUTE AnimationOnLoad.enterTime TO "
-                    f"{clock_name}.set_startTime\n"
-                )
+            elif (start_automatically and not trigger) or (trigger == "LOOP" and delay):
+                fw(f"ROUTE AnimationOnLoad.enterTime TO {start_input}\n")
 
         if animation["has_translation"]:
             value_decimals = _animation_decimal_places(
@@ -1752,9 +1797,9 @@ def _write_transform_animations(
             )
 
         if trigger == "BUTTON" or (not loop and not trigger):
-            targets = shared_clocks.values() if shared_clock else (clock_name,)
+            targets = shared_inputs if shared_clock else (start_input,)
             for target in targets:
-                fw(f"ROUTE {animation['touch_name']}.touchTime TO {target}.set_startTime\n")
+                fw(f"ROUTE {animation['touch_name']}.touchTime TO {target}\n")
 
 
 def _decompose_vrml_transform(matrix):
@@ -2482,8 +2527,14 @@ def save(
                     use_mesh_modifiers, use_color, color_type,
                 )
             for animation in group:
+                obj = animation["object"]
+                speed = getattr(obj, "vrml_animation_speed", 1.0)
+                delay = getattr(obj, "vrml_animation_delay", 0.0)
+                if not math.isfinite(speed) or speed <= 0 or not math.isfinite(delay) or delay < 0:
+                    raise ValueError(f"{obj.name}: check Playback Speed and Start Delay")
                 animation["start_frame"] = start
-                animation["cycle_interval"] = (end - start) / fps
+                animation["cycle_interval"] = (end - start) / fps / speed
+                animation["start_delay"] = delay
             transform_animations.extend(group)
 
         for index, animation in enumerate(transform_animations, start=1):
@@ -2607,7 +2658,8 @@ def save(
         fw("#VRML V2.0 utf8\n")
         fw("# Exported from Blender with the VRML2 Exporter extension\n")
         if ctr_rig is not None or any(
-            a.get("trigger") or getattr(a["object"], "vrml_custom_frame_range", False)
+            a.get("trigger") or a["start_delay"] or getattr(a["object"], "vrml_custom_frame_range", False)
+            or getattr(a["object"], "vrml_animation_speed", 1.0) != 1.0
             for a in transform_animations
         ):
             from . import interactive

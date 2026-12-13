@@ -2,6 +2,12 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.22 - 2026-12-13
+
+- Added per-mesh **Playback Speed** and **Start Delay (Seconds)**. Existing projects default to normal speed with no wait.
+- Allowed parts on one control to start at different times. Delayed loops wait only at startup; reversible hover cancels the wait when the pointer leaves.
+- Applied timing to movement, deformation, material changes and visibility without duplicating sampled keys.
+
 ## 0.7.0-alpha.21 - 2026-12-13
 
 - Added optional **Custom Frame Range** in Object Properties > VRML2 Export. Each mesh starts at its chosen first pose, with movement, deformation, materials and visibility sampled over that range.

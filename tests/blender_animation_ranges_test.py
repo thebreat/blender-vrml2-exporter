@@ -140,9 +140,10 @@ def check(folder, temp):
         assert scene.frame_current == 43 and scene.frame_subframe == 0.5
 
 
-addon.register()
-with TemporaryDirectory() as temporary:
-    folder = Path(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else Path(temporary)
-    folder.mkdir(parents=True, exist_ok=True)
-    check(folder, Path(temporary))
-print("Independent animation range checks passed.")
+if __name__ == "__main__":
+    addon.register()
+    with TemporaryDirectory() as temporary:
+        folder = Path(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else Path(temporary)
+        folder.mkdir(parents=True, exist_ok=True)
+        check(folder, Path(temporary))
+    print("Independent animation range checks passed.")

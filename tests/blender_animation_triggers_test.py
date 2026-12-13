@@ -163,6 +163,17 @@ def run(folder, temp):
     assert short.count("cycleInterval 0.5") == 1
     assert short.count("cycleInterval 1.5") == 3
     assert short.count("ROUTE CTRItem_Game.bounce TO ") == 2
+    blue.vrml_animation_speed = 2
+    blue.vrml_animation_delay = 0.75
+    timed = export(path)
+    clock = re.search(r"ROUTE CTRItem_Game.bounce TO (AnimationClock_\d+)Delay.request", timed)[1]
+    assert re.search(rf"DEF {clock} TimeSensor \{{\s+cycleInterval 0\.25\s", timed)
+    assert f"DEF {clock}Wait TimeSensor {{ cycleInterval 0.75" in timed
+    assert f"ROUTE CTRItem_Game.stopBounce TO {clock}Delay.cancel" in timed
+    assert f"ROUTE CTRItem_Game.stopBounce TO {clock}.set_stopTime" in timed
+    assert f"ROUTE CTRItem_Game.repeatBounce TO {clock}.set_loop" in timed
+    blue.vrml_animation_speed = 1
+    blue.vrml_animation_delay = 0
     blue.vrml_animation_trigger = "LOOP"
     reject("from Loop to Play on Click")
     blue.vrml_animation_trigger = "CLICK"

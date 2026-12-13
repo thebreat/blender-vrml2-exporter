@@ -198,7 +198,13 @@ def write_rig(fw, script, events, nodes, decimal_places):
                 fw(f"ROUTE {name}.cycleTime TO {game}.{event}\n")
                 outputs = TIMER_OUTPUTS
             else:
-                fw(f"ROUTE {game}.{event} TO {name}.set_startTime\n")
+                if binding.target.vrml_animation_delay:
+                    fw(f"ROUTE {game}.{event} TO {name}Delay.request\n")
+                    stop = binding.timer_stop_event.strip()
+                    if stop:
+                        fw(f"ROUTE {game}.{stop} TO {name}Delay.cancel\n")
+                else:
+                    fw(f"ROUTE {game}.{event} TO {name}.set_startTime\n")
                 outputs = TIMER_OUTPUTS[1:]
             for property_name, _, destination in outputs:
                 output = getattr(binding, property_name).strip()

@@ -89,6 +89,19 @@ two-second shutter hover are active. Check that the motions start as soon
 as triggered. The test also checks shared controls with unequal durations,
 sample steps, out-of-range keys, timeline restoration and invalid ranges.
 
+Run the playback speed and start delay check in a separate background process:
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python tests/blender_animation_timing_test.py
+```
+
+Pass `-- NEW_DIRECTORY` to keep Clockwork Cottage. In CTR, the windmill
+should wait two seconds, then turn every 1.5 seconds without further pauses.
+Each door click should wait half a second before a two-second motion. Hover
+over the gold button for two seconds: the left shutter opens first, the
+right one second later. Both close immediately when leaving. Check a short
+hover too: the right shutter should stay closed.
+
 Run the IK animation check inside Blender with:
 
 ```bash

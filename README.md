@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.21`
+- **Current package version:** `0.7.0-alpha.22`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -24,6 +24,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - Plays an opening motion backward on the next click with **Toggle on Click**.
 - Plays a motion once on hover or reverses it when the pointer leaves.
 - Lets each mesh use its own section of the timeline and repeat independently.
+- Changes playback speed and staggers start times per mesh without moving Blender keyframes.
 - Converts Blender shade smoothing to VRML `creaseAngle` values in radians.
 - Preserves Smooth by Angle thresholds such as 30°, 45°, and 90° per reusable geometry.
 - Preserves manually marked sharp edges alongside `creaseAngle` smoothing without changing the visible mesh shape.
@@ -54,13 +55,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.21.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.22.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.21.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.22.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -158,6 +159,8 @@ size. Start with 1 for the closest match to Blender.
 | **Animation Trigger** (Object Properties) | Choose click, hover or continuous playback. [Compare the choices](#choose-an-animation-trigger). |
 | **Custom Frame Range** (Object Properties) | Use **Start** and **End** to skip unrelated parts of the timeline. Leave it off to use the whole scene range. [See the windmill example](#give-each-part-its-own-frames). |
 | **Animation Button** (Object Properties) | Pick another mesh to click or hover over. Leave it empty to use the animated mesh itself. [Set up a button](#play-an-animation-with-a-button). |
+| **Playback Speed** (Object Properties) | Leave at **1** to match Blender. Use **2** to play twice as fast or **0.5** to take twice as long. This changes the WRL only. |
+| **Start Delay (Seconds)** (Object Properties) | Use **0** to start immediately. Try **0.5** for a half-second pause after the trigger. [Stagger several moving parts](#change-speed-and-stagger-starts). |
 | **Export CTR Interactive Item** | Use it for a script with buttons, timers, changing lights or words. Turn on **Export Animation** too if your item uses Blender keyframes. [Set up an interactive item](#author-a-ctr-interactive-item). |
 
 #### Placement and texture files
@@ -194,6 +197,23 @@ Select the **animated mesh**. Open **Object Properties > VRML2 Export > Animatio
 For hover, use **Export Animation**. No **Export CTR Interactive Item** or hand-written code is needed. The viewer must support VRML scripts and pointer hover. Choose a click option if your audience uses touchscreens.
 
 **Example: shutters.** Animate both shutters from closed to open. On each shutter, choose **Toggle on Hover** and set **Animation Button** to the same stationary switch. That way the target stays under the pointer as the shutters move. Parts with the same trigger and button share playback. Hover and toggle triggers wait for input even if other objects start automatically or loop.
+
+## Change speed and stagger starts
+
+Select the **moving mesh** and open **Object Properties > VRML2 Export**. Change **Playback Speed** or **Start Delay (Seconds)**, then export with **Export Animation** on. You can use either control with or without a custom frame range. Preview the result in the WRL viewer. Your Blender timeline and keyframes stay the same.
+
+For example, two shutters take two seconds to open in Blender. Give both the same **Animation Button** and **Toggle on Hover**. Set **Playback Speed** to **2** on both, then give just the right shutter a **Start Delay** of **1**. The left shutter opens in one second, then the right opens in one second. To move both together, give them matching times.
+
+| Trigger | When the delay applies |
+| --- | --- |
+| Play on Click, Animation Button or Play on Hover | Wait after each trigger. Extra triggers during the wait or motion don't queue more plays. Moving away doesn't cancel **Play on Hover**. |
+| Toggle on Click | Wait before opening and again before closing. |
+| Toggle on Hover | Hold the pointer over the target for the delay to open. Leaving early cancels the wait. Once moving, the part reverses immediately when you leave. |
+| Loop | Wait once after loading, then repeat without pauses. |
+| Start Automatically or Play Animations Together | Each part counts its own delay from the shared start signal. |
+| CTR Play Animation | Wait after the script sends the start signal. A stop signal during the wait cancels that start. |
+
+Speed changes the motion only. A one-second delay is always one second. Speed alone changes the clock without adding animation samples. Delays use viewer scripting, so check the result in your destination viewer.
 
 ## Give each part its own frames
 
