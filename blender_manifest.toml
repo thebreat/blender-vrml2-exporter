@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "io_scene_vrml2_export"
-version = "0.7.0-alpha.16.2"
+version = "0.7.0-alpha.18"
 name = "VRML2 Exporter"
 tagline = "Export mesh objects to VRML2 with colors and textures"
 maintainer = "thebreat"
@@ -14,6 +14,7 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [build]
 paths_exclude_pattern = [
+    ".DS_Store",
     "__pycache__/",
     ".git",
     "*.zip",

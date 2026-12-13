@@ -10,7 +10,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - **Bug reports and feature requests:** [GitHub Issues](https://github.com/thebreat/blender-vrml2-exporter/issues)
 - **License:** GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`)
 - **Extension ID:** `io_scene_vrml2_export`
-- **Current package version:** `0.7.0-alpha.16.2`
+- **Current package version:** `0.7.0-alpha.18`
 - **Minimum Blender version:** `4.2.0`
 
 ## Features
@@ -20,6 +20,7 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 - Applies evaluated modifiers when **Apply Modifiers** is enabled.
 - Applies object transforms, axis conversion, and a configurable global scale.
 - Exports sampled mesh-object location, rotation, positive scale, compatible modifier deformation, all six VRML2 Material Studio fields, and render visibility through VRML animation nodes when the alpha animation option is enabled.
+- Lets a separate button or an editable CTR script play one or more Blender animations.
 - Converts Blender shade smoothing to VRML `creaseAngle` values in radians.
 - Preserves Smooth by Angle thresholds such as 30°, 45°, and 90° per reusable geometry.
 - Preserves manually marked sharp edges alongside `creaseAngle` smoothing without changing the visible mesh shape.
@@ -50,13 +51,13 @@ A maintained Blender Extension for exporting mesh objects to **VRML 2.0 (`.wrl`)
 
 ## Install the packaged extension
 
-Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.16.2.zip`. **Do not extract it first.**
+Use the included distributable archive named `io_scene_vrml2_export-0.7.0-alpha.18.zip`. **Do not extract it first.**
 
 1. Open Blender 4.2 or newer.
 2. Open **Edit > Preferences**.
 3. Open **Get Extensions** or **Extensions**, depending on the Blender release.
 4. Open the menu in the upper-right corner and choose **Install from Disk**.
-5. Select `io_scene_vrml2_export-0.7.0-alpha.16.2.zip`.
+5. Select `io_scene_vrml2_export-0.7.0-alpha.18.zip`.
 6. Confirm the installation and enable **VRML2 Exporter** if Blender does not enable it automatically.
 7. Close Preferences.
 
@@ -82,7 +83,7 @@ The same archive works on Windows, macOS, and Linux; Blender installs it into th
 
 ## Use the exporter
 
-1. Open a `.blend` file containing at least one mesh object.
+1. Open a `.blend` file containing a mesh or a Blender Text object you want to export.
 2. Choose **File > Export > VRML2 (.wrl)**.
 3. Choose the destination and configure the export options.
 4. Select **Export VRML2**.
@@ -122,41 +123,118 @@ size. Start with 1 for the closest match to Blender.
 
 ### Export options
 
-| Option | Behavior |
+#### What gets exported
+
+| Option | When to use it |
 | --- | --- |
-| **Selection Only** | Exports selected mesh objects instead of every mesh in the scene. |
-| **Apply Modifiers** | Exports Blender's evaluated mesh with modifiers applied. |
-| **Two-Sided Faces** | Writes `solid FALSE` on every exported geometry so VRML viewers render both sides of its faces. Disabled by default; it is most useful for thin or open meshes and does not add thickness or repair mesh topology. |
-| **Geometry Reuse: Linked Objects Only** | Default. Reuses geometry only for objects that intentionally share Blender mesh data, such as duplicates created with `Alt+D`. |
-| **Geometry Reuse: All Identical Geometry** | Also reuses independent objects, including unchanged `Shift+D` copies, when their complete exported geometry is identical. |
-| **Geometry Reuse: Off** | Writes every object's geometry separately using baked coordinates. |
-| **Export Animation** | Alpha feature. Samples changing mesh-object locations, rotations, positive scales, shape keys, compatible modifiers including IK driven armatures, VRML2 material settings across one or more material slots, and render visibility across the scene frame range. Deformation export requires **Apply Modifiers**. Disabled by default. |
-| **Loop Animation** | Disabled by default. Each animation stays stopped until its own object is clicked, then plays once independently. Enable this option to begin on load and repeat all animations together. |
-| **Play Animations Together** | Available for non-looping animation. Uses one stopped shared clock so clicking any animated object starts every exported animation together. Disabled by default. |
-| **Start Automatically** | Available for non-looping animation. Uses a world-entry sensor to start playback when the viewer opens the WRL; clicking can replay it afterward. Disabled by default. |
-| **Sample Every** | Samples animated transforms every specified number of Blender frames. A value of 1 most closely follows Blender; larger values reduce file size and export time. The final scene frame is always included. |
-| **Texture and UVs** | Exports the active UV map and a referenced image texture when one can be found. |
-| **Deduplicate UV Coordinates** | Default. Writes each rounded UV coordinate once and reuses its index. Disable this only when comparing against older exporter output. |
-| **Colors / Materials** | Enables color-attribute or material-setting export. |
-| **Color Source: Color Attribute** | Uses the active point- or corner-domain mesh color attribute. Falls back to material colors if none is available. |
-| **Color Source: Material Settings** | Exports enabled VRML2 Material Studio `diffuseColor`, `emissiveColor`, `specularColor`, `ambientIntensity`, `shininess`, and `transparency` values. Ordinary Blender materials fall back to their viewport diffuse color. |
-| **Forward / Up** | Converts Blender coordinates to the target axis convention. Defaults remain forward `Z`, up `Y`. |
-| **Scale** | Multiplies exported coordinates by the selected value. |
-| **Path Mode** | Controls how image texture paths are written and whether Blender copies referenced files. The exported URL follows the selected mode, including **Match**, which keeps a Blender-relative path relative. A bare file name is added as an additional VRML alternative for viewers that resolve textures beside the `.wrl`. |
-| **Decimal Places** | Rounds coordinates, transforms, UVs, and colors from 0 to 9 decimal places. The default is 6. Thin geometry, small mapped UV triangles, and very small positive scales automatically retain additional precision when necessary. |
-| **Include Object Name Comments** | Keeps object names in the WRL as human-readable comments. Disable it for a small file-size saving. |
-| **Compact Output** | Removes indentation and blank lines while keeping valid VRML syntax. |
-| **Create Compressed WRZ Copy** | Creates a gzip-compressed `.wrz` file beside the ordinary `.wrl` export. |
+| **Selection Only** | Turn it on to export just the objects you've selected. For an item with hidden cutters or construction meshes, select the finished pieces first. A whole-scene export can include meshes hidden in the viewport. |
+| **Apply Modifiers** | Leave it on to export the shape you see after modifiers such as Mirror and Bevel. Turn it off if you want the base mesh. This setting works on the export and leaves your Blender modifiers editable. |
+| **Export Static Text as Mesh** | Turn it on for a title, label, or logo that should keep its Blender font and spacing. The letters become shapes in the WRL and remain editable text in Blender. With CTR interactive export enabled, signs assigned to a **Text Display** stay live so the game can change their words. |
+| **Geometry Reuse** | Start with **Linked Objects Only**. Copies made with **Alt+D** can share one written shape. Try **All Identical Geometry** to also share independent copies whose exported shapes match. Use **Off** when troubleshooting and you want every object's shape written separately. Each reused copy keeps its own placement. |
+
+#### How it looks in the viewer
+
+| Option | When to use it |
+| --- | --- |
+| **Export Explicit Normals** | Try it if a shiny ornament looks smooth in Blender but you can see lit triangles across its surface in CTR. It saves Blender's shading directions and can make the WRL larger. If the *outline* is angular, add geometry to the model. This setting affects shading. Meshes that change shape during animation still use the viewer's smoothing so lighting can follow the shape. |
+| **Two-Sided Faces** | Use it when a flat leaf, decal, or outline disappears when seen from one side. The export-panel checkbox applies to the whole export. For one object, use **Object Properties > VRML2 Export > Two-Sided Faces**. That choice is saved in the .blend. The surface stays the same thickness. |
+| **Texture and UVs** | Leave it on if an image gives the object its design or color. The active UV map tells the viewer where the image goes on the mesh. The exporter uses a supported image reference from the material. Complex Blender shader effects need to be baked into an image first. |
+| **Deduplicate UV Coordinates** | Leave it on to write fewer repeated image-placement coordinates. It helps keep textured WRLs smaller. Turn it off if you need to compare against an older export while troubleshooting. |
+| **Colors / Materials** | Leave it on to export painted colors or material settings. Turn it off if you want to leave those colors out of the export. |
+| **Color Source** | Pick **Color Attribute** if you painted colors directly onto the mesh. If it has no active color attribute, the exporter uses materials. Pick **Material Settings** for material colors or to include settings from VRML2 Material Studio, such as glow, shine, and transparency. Regular Blender materials use their viewport color as a fallback. |
+
+#### Animation and interactive items
+
+| Option | When to use it |
+| --- | --- |
+| **Export Animation** | Use it for movement or changes you set up on the Blender timeline. The export uses the scene's start and end frames. Keep **Apply Modifiers** on if a modifier bends or deforms the mesh. |
+| **Loop Animation** | Turn it on for something that should start on load and repeat, such as a spinning decoration. Leave it off for an animation that should play once per click. |
+| **Play Animations Together** | With looping off, turn it on if one click should start all the exported animations together. Leave it off if each animated object should respond to its own click. |
+| **Start Automatically** | With looping off, turn it on if the animation should play once when the WRL opens. A click can replay it afterward. |
+| **Sample Every** | Start at **1** for one sample per Blender frame. Try **2** or **3** if the export is large, then check quick moves or bends for lost detail. The exporter always includes the final scene frame. |
+| **Animation Button** (Object Properties) | Use it when clicking one mesh should play a different mesh's animation. For example, click a switch to lift a gate. [Set up a button](#play-an-animation-with-a-button). |
+| **Export CTR Interactive Item** | Use it for a script with buttons, timers, changing lights or words. Turn on **Export Animation** too if your item uses Blender keyframes. [Set up an interactive item](#author-a-ctr-interactive-item). |
+
+#### Placement and texture files
+
+| Option | When to use it |
+| --- | --- |
+| **Forward / Up** | These tell the exporter which way your model should face and stand in the viewer. Start with the defaults (**Z** forward, **Y** up). Adjust them if your destination shows the item sideways or facing the wrong way. |
+| **Scale** | Use **1** to keep the same size. Use **0.5** for half size or **2** for double. This changes the exported item only. |
+| **Path Mode** | Choose how the viewer should find your texture files. **Auto** lets Blender choose. **Relative** points to the image from the WRL's folder. **Absolute** uses the full location on your computer. **Match** follows how the image path is stored in Blender. **Strip Path** gives the viewer just the filename, useful when you're putting the image beside the WRL yourself. **Copy** gathers referenced images in a `textures` folder beside the WRL. Share the images along with the WRL if the item uses them. |
+
+#### File size and troubleshooting
+
+| Option | When to use it |
+| --- | --- |
+| **Decimal Places** | Leave it at **6** to start. Lower values round coordinates and other numbers more for a smaller file. Check fine details and texture placement after lowering it. The exporter can keep extra digits to protect very small faces, UV triangles, or scales. |
+| **Include Object Name Comments** | Leave it on if you might open the WRL in a text editor to find a specific Blender object. Turn it off for a small size saving. |
+| **Compact Output** | Turn it on to remove formatting whitespace from the WRL. The model looks the same, and the file is harder to skim by hand. |
+| **Create Compressed WRZ Copy** | Turn it on when your viewer or upload workflow supports compressed VRML. You get a smaller `.wrz` beside the readable `.wrl`. |
+
+**Quick checks.** If a sign uses the wrong font, turn on **Export Static Text as Mesh** and check that the sign is only assigned to a **Text Display** if the game changes it. If an outline vanishes from one side, try the object's **Two-Sided Faces** setting. If you see triangles across an ornament's *surface*, try **Export Explicit Normals**.
+
+## Play an animation with a button
+
+For a simple switch, you don't need a script.
+
+1. Animate the gate and check it moves when you play the Blender timeline.
+2. Select the **gate** (the part that moves). In **Object Properties > VRML2 Export > Animation Button**, pick the switch mesh (the part you click).
+3. If the gate has several moving parts, give each animated mesh the same button. They will start together. You can give a second gate its own switch.
+4. Export with **Export Animation** on. Include the switch and the moving parts if using **Selection Only**. Leave **Export CTR Interactive Item** off unless you also use a script.
+5. In the viewer, click the switch. The gate plays once through the scene frame range. Click again after it finishes to replay from the start. To return smoothly to the starting position, key that pose again on the last frame.
+
+Meshes assigned to a button or **Play Animation** wait for their trigger. **Loop Animation**, **Start Automatically** and **Play Animations Together** still apply to the other animated meshes. For example, snow can keep falling while the gate waits. Clear **Animation Button** with the X to restore normal playback.
+
+## Author a CTR interactive item
+
+1. In Blender's **Text Editor**, create a datablock with your ECMAScript. Select it under **Scene Properties > CTR Interactive Item > Game Script**.
+2. Click **Add Binding** for each connection. Choose a type, enter the **Script Event** name from your code, and choose an object or timer interval. Add the bindings your scene needs.
+3. Save the .blend. In **File > Export > VRML2 (.wrl)**, enable **Export CTR Interactive Item**. Enable **Export Animation** too for keyed motion or material changes. Glow bindings need **Colors / Materials** with **Color Source** set to **Material Settings**. For selection-only exports, include each bound object. North Pole Signal uses **Forward: -Z**, **Up: Y**.
+4. Edit your model or script and re-export. Saved references follow object renames.
+
+| Scene option | What it does |
+| --- | --- |
+| **Game Script** | Pick the text you saved in Blender's Text Editor. This is the code that decides what your item does. |
+| **Add Binding** | Add a row for each connection between your scene and the game script. Use the **X** on a row to remove that connection. |
+| **Script Event** | Enter the name that this row uses in the script. On a click or timer row it's a function name. On a light or text row it's the name the script sends its update to. |
+| **Click Target** | Pick a mesh that people can click, such as a Start button or an ornament. |
+| **Play Animation** | Pick an animated mesh and name its **Start Output**. Use this instead of **Animation Button** when the game decides whether to play, such as opening a gate only after a correct answer. |
+| **Timer** | Use it for actions that happen at intervals, such as flashing one ornament at a time. Set **Interval (Seconds)** to the time between pulses and **Loop** if it should keep repeating once active. |
+| **Material Glow** | Pick a mesh whose glow should change during play, such as an ornament that lights up when it's your turn. It needs one assigned material. |
+| **Text Display** | Pick a Blender Text object whose words should change, such as a scoreboard that goes from “Press Start” to “You Win.” Blender supplies its placement, size, alignment, and initial wording. **Maximum Width** caps how wide the live display can get; use **0** for no cap. |
+
+For script authors, **Click Target** and **Timer** pass a time value (`SFTime`) to your named functions. **Material Glow** uses an `SFColor`. For **Text Display**, assign an `MFString`, such as `counterChanged = new MFString("Ready")`.
+
+The exporter declares event types and writes routes. Compatible bindings may share an event name, for example to drive two displays at once. An optional `initialize()` can set initial outputs. Enter ECMAScript source without a VRML Script wrapper or URL prefix.
+
+On a **Timer** binding, **Script Event** is the function that receives clock pulses. **Loop** sets the timer's initial repeat behavior. The three optional output names let the script control that particular timer.
+
+- **Start Output** makes the timer wait for the script. Assign the click timestamp to the named output to start it. VRML97 ignores another start while the timer is already active.
+- **Stop Output** stops a running timer when the script assigns a later timestamp, such as the Stop button's click time.
+- **Loop Output** changes repeat behavior when the script assigns `true` or `false`.
+
+### Start an animation from a script
+
+Add a **Click Target** for the blue button with **Script Event** set to `pressBlue`. Add **Play Animation** for the blue ornament with **Start Output** set to `bounce`. Use this Blender Text as the **Game Script**:
+
+```js
+function pressBlue(t) { bounce = t; }
+```
+
+Here `t` is the time of the click. Sending it to `bounce` starts the ornament's animation. To move its cap at the same time, add another **Play Animation** row for the cap with the same **Start Output**. Leave **Stop Output** and **Loop Output** blank to play once, or use them as described for timers above. Use one **Play Animation** row per animated mesh.
+
+You can combine a scripted **Material Glow** with keyframed color or movement. If you keyframed the glow itself, remove that glow binding so only one source controls it.
 
 ## Known limitations
 
-- The extension exports mesh objects only. Cameras, lights, armature objects/bones, IK targets, and scene hierarchy are not exported as controls. Keyframe an IK target in Blender; the exporter samples the resulting mesh deformation and writes it as VRML coordinate animation.
-- Animation support in `0.7.0-alpha.16.1` covers evaluated mesh-object world-location, world-rotation, positive scale, shape keys and enabled modifier deformation on stable-vertex-count meshes, including IK driven armatures and meshes split into multiple Material Studio Shapes, all six VRML2 Material Studio fields across one or more exported material slots, and keyed render visibility. Compatible modifiers include Armature, Displace, Simple Deform, Lattice, Curve, and Geometry Nodes. Non-looping objects use independent click clocks by default or one optional synchronized click clock, and can optionally play once on load; looping animation remains synchronized. Scale that reaches zero or becomes negative, and topology-changing deformation are not yet exported.
+- The extension exports meshes and supported text. Cameras, lights, bones, IK targets, and the Blender scene hierarchy do not become controls in the WRL. For IK, keyframe the target in Blender and export the resulting mesh motion.
+- Animation covers mesh movement, rotation, positive scale, shape keys, compatible modifiers, all six Material Studio fields and render visibility. Deformation requires stable mesh topology. Scale that reaches zero or becomes negative, and topology changes are not supported. Button and script triggers play the scene's full exported frame range, not individual clips.
 - Visibility animation uses a standard VRML97 `Script` and `Switch`. The target viewer must permit ECMAScript execution. An object that ends hidden cannot be clicked again because it has no visible surface; animate it back to visible by the final frame or use looping mode.
 - Geometry is triangulated during export.
 - Mirrored (negative-scale) linked objects can reuse a separate reflected geometry when the remaining transform has no shear. A mesh used both normally and mirrored needs two geometry definitions because VRML97 `Transform` scale values must be positive. Sheared transforms are still baked per object. Reflected geometry has its triangle winding corrected for one-sided VRML viewers.
 - Linked objects whose evaluated geometry differs because of modifiers, colors, or UV data are not combined.
-- Custom split normals and specialized normal-editing modifier results are not written as explicit VRML normal arrays; ordinary shade smoothing, Smooth by Angle, and Mark Sharp boundaries are supported.
+- Enable **Export Explicit Normals** to include Blender's corner normals, including evaluated normal modifiers when **Apply Modifiers** is enabled.
 - Blender shader node graphs are not converted to VRML materials. VRML2 Material Studio's stored VRML values are supported directly.
 - The exporter uses the first usable image texture found in an object's node-based materials; it does not reproduce complex multi-texture shading.
 - Color alpha values are ignored because the current writer outputs RGB values.
@@ -169,6 +247,7 @@ size. Start with 1 for the closest match to Blender.
 blender_manifest.toml  Extension identity, version, compatibility, license, and permissions
 __init__.py            Blender operator, user interface, registration, and menu entry
 export_vrml2.py        Mesh conversion and VRML writer
+interactive.py         CTR script connections and live text
 README.md              User, installation, support, and development documentation
 CHANGELOG.md           Version history
 LICENSE                GNU GPL version 3 license text

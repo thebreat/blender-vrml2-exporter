@@ -49,14 +49,19 @@ class ExportMenu:
     def remove(callback):
         return None
 
-bpy.types = types.SimpleNamespace(Operator=Operator, TOPBAR_MT_file_export=ExportMenu)
+bpy.types = types.SimpleNamespace(
+    Operator=Operator, Panel=object, PropertyGroup=object, Object=object,
+    Text=object, TOPBAR_MT_file_export=ExportMenu,
+)
 
 bpy_props = types.ModuleType('bpy.props')
 for prop_name in (
     'BoolProperty',
+    'CollectionProperty',
     'EnumProperty',
     'FloatProperty',
     'IntProperty',
+    'PointerProperty',
     'StringProperty',
 ):
     setattr(bpy_props, prop_name, lambda **kwargs: kwargs)
@@ -105,6 +110,7 @@ assert package.ExportVRML.bl_idname == 'export_scene.vrml2'
 assert package.ExportVRML.filename_ext == '.wrl'
 assert package.ExportVRML.__annotations__['geometry_reuse']['default'] == 'LINKED'
 assert package.ExportVRML.__annotations__['two_sided_faces']['default'] is False
+assert package.ExportVRML.__annotations__['export_static_text_as_mesh']['default'] is False
 assert package.ExportVRML.__annotations__['export_animation']['default'] is False
 assert package.ExportVRML.__annotations__['animation_loop']['default'] is False
 assert package.ExportVRML.__annotations__['animation_play_together']['default'] is False

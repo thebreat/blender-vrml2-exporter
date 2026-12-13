@@ -41,6 +41,19 @@ world-entry sensor routes for optional one-shot playback on load; and discrete
 render visibility animation. Automatic playback must also be checked in a VRML
 viewer because these tests verify exported nodes and routes, not viewer timing.
 
+Run the button and script playback check in a separate background process:
+
+```bash
+blender --background --factory-startup --python-exit-code 1 --python tests/blender_animation_triggers_test.py
+```
+
+Pass `-- DIRECTORY` at the end to keep the Bouncing Ornaments Blender and WRL
+demo in a new directory. The test saves and reopens the scene, checks routes,
+combines click controls with looping and automatic playback, and deliberately
+tries invalid settings to verify the last good WRL survives. For a live check,
+click each colored base in CTR. Only the matching ornament and cap should
+bounce, and they should be replayable after landing.
+
 Run the IK animation check inside Blender with:
 
 ```bash

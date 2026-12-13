@@ -14,9 +14,11 @@ import traceback
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     IntProperty,
+    PointerProperty,
     StringProperty,
 )
 from bpy_extras.io_utils import (
@@ -26,10 +28,11 @@ from bpy_extras.io_utils import (
     path_reference_mode,
 )
 
-from . import export_vrml2
+from . import export_vrml2, interactive
 
 if _needs_reload:
     export_vrml2 = importlib.reload(export_vrml2)
+    interactive = importlib.reload(interactive)
 
 
 @orientation_helper(axis_forward="Z", axis_up="Y")
@@ -43,6 +46,11 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
 
     filename_ext = ".wrl"
     filter_glob: StringProperty(default="*.wrl", options={"HIDDEN"})
+    export_interactive: BoolProperty(
+        name="Export CTR Interactive Item",
+        description="Add the click targets, game script, and status text from Scene Properties",
+        default=False,
+    )
 
     use_selection: BoolProperty(
         name="Selection Only",
@@ -54,6 +62,20 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         name="Apply Modifiers",
         description="Export the evaluated mesh with modifiers applied",
         default=True,
+    )
+
+    export_static_text_as_mesh: BoolProperty(
+        name="Export Static Text as Mesh",
+        description=(
+            "Export Blender lettering as geometry while keeping the source text editable. "
+            "CTR Text Display bindings still export as live text"
+        ),
+        default=False,
+    )
+    export_normals: BoolProperty(
+        name="Export Explicit Normals",
+        description="Include Blender shading directions for viewers that render crease angles as flat faces",
+        default=False,
     )
 
     two_sided_faces: BoolProperty(
@@ -78,7 +100,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         name="Loop Animation",
         description=(
             "Repeat continuously and begin when the WRL opens; when disabled, "
-            "each animation stays stopped until its own object is clicked"
+            "click to play once. Button and script triggers override this setting"
         ),
         default=False,
     )
@@ -205,7 +227,7 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         scene = getattr(context, "scene", None)
-        return scene is not None and any(obj.type == "MESH" for obj in scene.objects)
+        return scene is not None and any(obj.type in {"MESH", "FONT"} for obj in scene.objects)
 
     def execute(self, context):
         from mathutils import Matrix
@@ -244,7 +266,9 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
 
         layout.prop(self, "use_selection")
         layout.prop(self, "use_mesh_modifiers")
+        layout.prop(self, "export_static_text_as_mesh")
         layout.prop(self, "two_sided_faces")
+        layout.prop(self, "export_normals")
         layout.prop(self, "geometry_reuse")
 
         row = layout.row(align=True)
@@ -279,6 +303,13 @@ class ExportVRML(bpy.types.Operator, ExportHelper):
         frame_range_row = layout.row()
         frame_range_row.active = self.export_animation
         frame_range_row.label(text="Uses the scene start and end frames")
+        if self.export_animation:
+            layout.label(text="Optional button: Object Properties > VRML2 Export")
+
+        layout.separator()
+        layout.prop(self, "export_interactive")
+        if self.export_interactive:
+            layout.label(text="Set up bindings in Scene Properties")
 
         layout.separator()
         layout.prop(self, "axis_forward")
@@ -299,17 +330,148 @@ def menu_func_export(self, context):
     self.layout.operator(ExportVRML.bl_idname, text="VRML2 (.wrl)")
 
 
-classes = (ExportVRML,)
+class VRMLCTRBinding(bpy.types.PropertyGroup):
+    def _target(self, obj):
+        return obj.type == ("FONT" if self.kind == "TEXT" else "MESH")
+
+    kind: EnumProperty(name="Binding Type", items=(
+        ("CLICK", "Click Target", "Send the object's click time to a script function"),
+        ("TIMER", "Timer", "Send each clock cycle time to a script function"),
+        ("GLOW", "Material Glow", "Drive a mesh material's emissive color from the script"),
+        ("TEXT", "Text Display", "Drive a Blender Text object's display string from the script"),
+        ("PLAY", "Play Animation", "Send a time from the script to start this mesh's Blender animation"),
+    ))
+    event: StringProperty(name="Script Event", description="Name of the script function or output")
+    target: PointerProperty(name="Object", type=bpy.types.Object, poll=_target)
+    interval: FloatProperty(name="Interval (Seconds)", default=0.7, min=0.001)
+    timer_loop: BoolProperty(
+        name="Loop",
+        description="Repeat each cycle until the timer stops",
+        default=True,
+    )
+    timer_start_event: StringProperty(
+        name="Start Output",
+        description="Optional SFTime script output for starting this timer. Leave blank for normal VRML startup",
+    )
+    timer_stop_event: StringProperty(
+        name="Stop Output",
+        description="Optional script output: send a later time to stop the timer or animation",
+    )
+    timer_loop_event: StringProperty(
+        name="Loop Output",
+        description="Optional script output: send true or false to change whether playback repeats",
+    )
+    width: FloatProperty(name="Maximum Width", default=0.0, min=0.0,
+                         description="Maximum width in text-local units (0 means unlimited)")
+
+
+class VRMLCTRItemSettings(bpy.types.PropertyGroup):
+    script: PointerProperty(name="Game Script", type=bpy.types.Text)
+    bindings: CollectionProperty(type=VRMLCTRBinding)
+
+
+class VRML_OT_ctr_binding(bpy.types.Operator):
+    bl_idname = "scene.vrml_ctr_binding"
+    bl_label = "Edit CTR Bindings"
+    bl_options = {"UNDO", "INTERNAL"}
+
+    index: IntProperty(default=-1, options={"HIDDEN"})
+
+    def execute(self, context):
+        bindings = context.scene.vrml_ctr_item.bindings
+        if self.index == -1:
+            bindings.add()
+        elif 0 <= self.index < len(bindings):
+            bindings.remove(self.index)
+        else:
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class VRML_PT_ctr_item(bpy.types.Panel):
+    bl_label = "CTR Interactive Item"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "scene"
+
+    def draw(self, context):
+        settings = context.scene.vrml_ctr_item
+        self.layout.prop(settings, "script")
+        for index, binding in enumerate(settings.bindings):
+            box = self.layout.box()
+            row = box.row(align=True)
+            row.prop(binding, "kind", text="")
+            row.operator("scene.vrml_ctr_binding", text="", icon="X").index = index
+            box.prop(binding, "event", text="Start Output" if binding.kind == "PLAY" else "Script Event")
+            if binding.kind == "TIMER":
+                box.prop(binding, "interval")
+                box.prop(binding, "timer_loop")
+                box.prop(binding, "timer_start_event")
+                box.prop(binding, "timer_stop_event")
+                box.prop(binding, "timer_loop_event")
+            else:
+                box.prop(binding, "target")
+                if binding.kind == "TEXT":
+                    box.prop(binding, "width")
+                elif binding.kind == "PLAY":
+                    box.prop(binding, "timer_stop_event")
+                    box.prop(binding, "timer_loop_event")
+                    box.label(text="Enable Export Animation and CTR on export")
+        self.layout.operator("scene.vrml_ctr_binding", text="Add Binding", icon="ADD").index = -1
+
+
+class VRML_PT_object_export(bpy.types.Panel):
+    bl_label = "VRML2 Export"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "object"
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type in {"MESH", "FONT"}
+
+    def draw(self, context):
+        self.layout.prop(context.object, "vrml_two_sided_faces")
+        if context.object.type == "MESH":
+            self.layout.prop(context.object, "vrml_animation_button")
+
+
+classes = (
+    ExportVRML, VRMLCTRBinding, VRMLCTRItemSettings, VRML_OT_ctr_binding,
+    VRML_PT_ctr_item, VRML_PT_object_export,
+)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.vrml_ctr_item = PointerProperty(type=VRMLCTRItemSettings)
+    bpy.types.Object.vrml_animation_button = PointerProperty(
+        name="Animation Button",
+        description=(
+            "On an animated mesh, pick another mesh to click to play it once. "
+            "This overrides automatic, loop and play-together settings for this mesh. "
+            "Leave empty for normal playback"
+        ),
+        type=bpy.types.Object,
+        poll=lambda obj, target: target.type == "MESH" and target != obj,
+    )
+    bpy.types.Object.vrml_two_sided_faces = BoolProperty(
+        name="Two-Sided Faces",
+        description=(
+            "Show both sides of this object's exported geometry, even when "
+            "the scene-wide Two-Sided Faces export option is off"
+        ),
+        default=False,
+    )
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+    del bpy.types.Scene.vrml_ctr_item
+    del bpy.types.Object.vrml_animation_button
+    del bpy.types.Object.vrml_two_sided_faces
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

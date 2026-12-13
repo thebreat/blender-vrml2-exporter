@@ -2,6 +2,40 @@
 
 All notable changes to this maintained fork are recorded here.
 
+## 0.7.0-alpha.18 - 2026-12-13
+
+- Added an optional Animation Button on animated meshes. One button can start several moving parts without a script.
+- Enabled timeline animation and CTR interactive export together. Play Animation bindings accept start, stop and loop signals from the editable game script.
+- Kept explicitly triggered parts independent from background loops and automatic playback. Added checks for missing buttons, missing animation and conflicting controls.
+
+## 0.7.0-alpha.17.7 - 2026-12-10
+
+- Added optional explicit normals for viewers that do not render crease-angle smoothing correctly.
+
+## 0.7.0-alpha.17.6 - 2026-11-30
+
+- Simplified text export to one option for fixed lettering. CTR game-controlled text stays live.
+
+## 0.7.0-alpha.17.5 - 2026-11-30
+
+- Added an object-level **Two-Sided Faces** setting for flat artwork and other meshes that need back faces visible without making the whole export two-sided.
+
+## 0.7.0-alpha.17.4 - 2026-11-30
+
+- Added **Bake Bound Text Too** so static lettering can be exported as meshes even when the scene still contains CTR Text Display bindings.
+
+## 0.7.0-alpha.17.3 - 2026-11-30
+
+- Added **Export Static Text as Mesh** to preserve Blender lettering as geometry at export time. CTR Text Display bindings still output live VRML text.
+
+## 0.7.0-alpha.17.2 - 2026-11-30
+
+- Added optional per-timer script outputs for starting, stopping, and changing loop behavior. Timers with a start output wait for the script before running.
+
+## 0.7.0-alpha.17.1 - 2026-11-28
+
+- Added opt-in CTR interactive export with a Blender Text script and configurable click, timer, material glow, and text display bindings.
+
 ## 0.7.0-alpha.16.2 - 2026-11-18
 
 - Reused linked mirrored geometry by baking one canonical reflection per mesh instead of baking each reflected object's full transform.

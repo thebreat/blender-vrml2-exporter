@@ -498,6 +498,60 @@ def _write_face_indices(fw, faces, index_for_loop):
         fw("-1 ")
 
 
+_NORMAL_LAYERS = ("vrml_normal_x", "vrml_normal_y", "vrml_normal_z")
+
+
+def _store_corner_normals(bm, mesh):
+    """Carry Blender's shading directions through triangulation and material splits."""
+    normals = mesh.corner_normals
+    float_layers = bm.loops.layers.float
+    layers = [float_layers.get(name) or float_layers.new(name) for name in _NORMAL_LAYERS]
+    for face in bm.faces:
+        indices = {
+            mesh.loops[index].vertex_index: index
+            for index in mesh.polygons[face.index].loop_indices
+        }
+        for loop in face.loops:
+            for layer, component in zip(layers, normals[indices[loop.vert.index]].vector):
+                loop[layer] = component
+
+
+def _write_corner_normals(fw, bm, normal_transform):
+    from mathutils import Vector
+
+    layers = [bm.loops.layers.float[name] for name in _NORMAL_LAYERS]
+    by_vertex = {}
+    per_vertex = True
+    unique = {}
+    indices = []
+    for face in bm.faces:
+        for loop in face.loops:
+            normal = normal_transform @ Vector(tuple(loop[layer] for layer in layers))
+            if not normal.length_squared:
+                normal = face.normal
+            if not normal.length_squared:
+                normal = Vector((0, 0, 1))
+            key = " ".join(_format_float(value, 6) for value in normal.normalized())
+            vertex = loop.vert.index
+            if by_vertex.setdefault(vertex, key) != key:
+                per_vertex = False
+            indices.append(unique.setdefault(key, len(unique)))
+        indices.append(-1)
+    if not indices:
+        return
+    if per_vertex:
+        values = [by_vertex.get(vertex.index, "0 0 1") for vertex in bm.verts]
+    else:
+        values = unique
+    fw("\tnormal Normal { vector [ ")
+    fw(" ".join(values))
+    fw(" ] }\n")
+    if not per_vertex:
+        fw("\tnormalIndex [ ")
+        fw(" ".join(map(str, indices)))
+        fw(" ]\n")
+
+
 def _write_indexed_face_set(
     fw,
     bm,
@@ -512,6 +566,7 @@ def _write_indexed_face_set(
     crease_angle,
     two_sided_faces=False,
     coordinate_name=None,
+    normal_transform=None,
 ):
     """Write the reusable geometry portion of a VRML Shape node."""
     coordinate_decimals = _coordinate_decimal_places(bm, decimal_places)
@@ -538,6 +593,8 @@ def _write_indexed_face_set(
         )
     fw("]\n")
     fw("\t}\n")
+    if normal_transform is not None:
+        _write_corner_normals(fw, bm, normal_transform)
 
     if use_color:
         if color_type == "MATERIAL":
@@ -1208,6 +1265,35 @@ def _coordinate_animation_decimal_places(point_frames, requested, maximum=9):
     return maximum
 
 
+def _animation_sensors(animations, mesh_objects, clicks, loop, use_mesh_modifiers):
+    """Share one TouchSensor per clickable mesh, even for several actions."""
+    sensors = clicks.copy()
+    buttons = set()
+    for animation in animations:
+        if animation.get("trigger") == "SCRIPT":
+            continue
+        obj = animation["object"]
+        button = getattr(obj, "vrml_animation_button", None)
+        if button is not None:
+            buttons.add(button)
+            animation["trigger"] = "BUTTON"
+        elif loop:
+            continue
+        animation["touch_name"] = sensors.setdefault(
+            button if button is not None else obj, animation["touch_name"]
+        )
+    if buttons:
+        exported = set(mesh_objects)
+        depsgraph = bpy.context.evaluated_depsgraph_get() if use_mesh_modifiers else None
+        for button in buttons:
+            if button not in exported:
+                raise ValueError(f"Include Animation Button '{button.name}' in your export")
+            mesh = button.evaluated_get(depsgraph) if depsgraph is not None else button
+            if not mesh.data.polygons:
+                raise ValueError(f"Animation Button '{button.name}' needs mesh faces")
+    return sensors
+
+
 def _write_transform_animations(
     fw,
     animations,
@@ -1223,15 +1309,16 @@ def _write_transform_animations(
 
     timing_decimals = max(decimal_places, 6)
     fw("\n# Transform animation\n")
-    if start_automatically and not loop:
+    # Explicit buttons and game events always have their own stopped clocks.
+    has_default = any(not a.get("trigger") for a in animations)
+    if has_default and start_automatically and not loop:
         # A one-shot TimeSensor with startTime 0 has already expired by the
         # time a VRML world loads. The ProximitySensor emits the viewer's
         # actual entry time once it enters this world-enclosing region.
         fw("DEF AnimationOnLoad ProximitySensor {\n")
         fw("\tsize 1000000000 1000000000 1000000000\n")
         fw("}\n")
-    shared_clock = loop or play_together
-    if shared_clock:
+    if has_default and (loop or play_together):
         fw("DEF AnimationClock TimeSensor {\n")
         fw(
             "\tcycleInterval %s\n"
@@ -1245,6 +1332,8 @@ def _write_transform_animations(
             fw("ROUTE AnimationOnLoad.enterTime TO AnimationClock.set_startTime\n")
 
     for animation_index, animation in enumerate(animations, start=1):
+        trigger = animation.get("trigger")
+        shared_clock = (loop or play_together) and not trigger
         clock_name = (
             "AnimationClock"
             if shared_clock
@@ -1260,7 +1349,7 @@ def _write_transform_animations(
             # The TouchSensor or world-entry sensor supplies the current time.
             fw("\tstartTime -1\n")
             fw("}\n")
-            if start_automatically:
+            if start_automatically and not trigger:
                 fw(
                     "ROUTE AnimationOnLoad.enterTime TO "
                     f"{clock_name}.set_startTime\n"
@@ -1499,7 +1588,7 @@ def _write_transform_animations(
                 f"{animation['visibility_switch_name']}.set_whichChoice\n"
             )
 
-        if not loop:
+        if trigger == "BUTTON" or (not loop and not trigger):
             fw(
                 f"ROUTE {animation['touch_name']}.touchTime TO "
                 f"{clock_name}.set_startTime\n"
@@ -1753,6 +1842,7 @@ def save_bmesh(
     two_sided_faces=False,
     coordinate_name=None,
     material_name=None,
+    normal_transform=None,
 ):
     """Write one triangulated BMesh as a VRML Shape node."""
     base_src = os.path.dirname(bpy.data.filepath) or os.getcwd()
@@ -1842,6 +1932,7 @@ def save_bmesh(
         crease_angle,
         two_sided_faces,
         coordinate_name,
+        normal_transform,
     )
     geometry_text = geometry_buffer.getvalue()
     geometry_indent = f"{indent}\t"
@@ -1915,12 +2006,15 @@ def save_object(
     material_name=None,
     material_names=None,
     coordinate_names=None,
+    export_normals=False,
 ):
-    """Evaluate and export a single mesh object."""
-    if obj.type != "MESH":
-        raise TypeError(f"Expected a mesh object, got {obj.type!r}")
+    """Evaluate and export one mesh or static Blender Text object."""
+    if obj.type not in {"MESH", "FONT"}:
+        raise TypeError(f"Expected a mesh or text object, got {obj.type!r}")
 
+    two_sided_faces = two_sided_faces or getattr(obj, "vrml_two_sided_faces", False)
     obj_eval = None
+    mesh_owner = None
     bm = None
     try:
         if use_mesh_modifiers:
@@ -1929,23 +2023,37 @@ def save_object(
 
             depsgraph = bpy.context.evaluated_depsgraph_get()
             obj_eval = obj.evaluated_get(depsgraph)
+            mesh_owner = obj_eval
             mesh = obj_eval.to_mesh(
                 preserve_all_data_layers=True,
                 depsgraph=depsgraph,
             )
+        elif obj.type == "FONT":
+            mesh_owner = obj
+            mesh = obj.to_mesh()
+        else:
+            if export_normals and obj.mode == "EDIT":
+                obj.update_from_editmode()
+            mesh = obj.data
+
+        if obj.type == "FONT" and (mesh is None or not mesh.polygons):
+            return 0
+        if mesh_owner is None and obj.mode == "EDIT" and not export_normals:
+            bm = bmesh.from_edit_mesh(mesh).copy()
+        else:
             bm = bmesh.new()
             bm.from_mesh(mesh)
-        else:
-            mesh = obj.data
-            if obj.mode == "EDIT":
-                bm = bmesh.from_edit_mesh(mesh).copy()
-            else:
-                bm = bmesh.new()
-                bm.from_mesh(mesh)
 
+        normal_transform = None
+        if export_normals and len(mesh.corner_normals):
+            from mathutils import Matrix
+
+            _store_corner_normals(bm, mesh)
+            normal_transform = Matrix.Identity(3)
         bmesh.ops.triangulate(bm, faces=list(bm.faces))
         crease_angle = _crease_angle_for_mesh(obj, bm, use_mesh_modifiers)
-        _split_sharp_edges_for_crease_angle(bm, crease_angle)
+        if normal_transform is None:
+            _split_sharp_edges_for_crease_angle(bm, crease_angle)
         object_matrix = obj_eval.matrix_world if obj_eval is not None else obj.matrix_world
         export_matrix = global_matrix @ object_matrix
         transform = (
@@ -1970,9 +2078,15 @@ def save_object(
             )
             if mirrored_transform is not None:
                 _apply_baked_transform(bm, reflection)
+                if normal_transform is not None:
+                    normal_transform = reflection.to_3x3()
                 transform = mirrored_transform
         if transform is None:
             _apply_baked_transform(bm, export_matrix)
+            if normal_transform is not None:
+                normal_transform = export_matrix.to_3x3().inverted_safe().transposed()
+        if normal_transform is not None:
+            bm.normal_update()
         bm.verts.index_update()
         bm.faces.index_update()
 
@@ -2082,6 +2196,7 @@ def save_object(
                             else None
                         ),
                         material_names.get(material_index) if material_names else None,
+                        normal_transform,
                     )
                 finally:
                     subset.free()
@@ -2112,6 +2227,7 @@ def save_object(
                     material_name
                     or (material_names.get(0) if material_names else None)
                 ),
+                normal_transform,
             )
         if transform is not None:
             fw("\t]\n")
@@ -2120,8 +2236,8 @@ def save_object(
     finally:
         if bm is not None:
             bm.free()
-        if obj_eval is not None:
-            obj_eval.to_mesh_clear()
+        if mesh_owner is not None:
+            mesh_owner.to_mesh_clear()
 
 
 def save(
@@ -2147,8 +2263,11 @@ def save(
     animation_frame_step=1,
     animation_play_together=False,
     animation_start_automatically=False,
+    export_interactive=False,
+    export_static_text_as_mesh=False,
+    export_normals=False,
 ):
-    """Export mesh objects from the current context to a VRML 2.0 file."""
+    """Export objects from the current context to a VRML 2.0 file."""
     if global_matrix is None:
         from mathutils import Matrix
 
@@ -2157,10 +2276,9 @@ def save(
     scene = context.scene
     source_objects = context.selected_objects if use_selection else scene.objects
     mesh_objects = [obj for obj in source_objects if obj.type == "MESH"]
-
-    if not mesh_objects:
-        operator.report({"WARNING"}, "No mesh objects were available to export")
-        return {"CANCELLED"}
+    static_text_objects = [
+        obj for obj in source_objects if obj.type == "FONT" and obj.data.body.strip()
+    ] if export_static_text_as_mesh else []
 
     copy_set = set()
     if geometry_reuse not in {"LINKED", "IDENTICAL", "OFF"}:
@@ -2169,6 +2287,10 @@ def save(
         raise ValueError("Decimal places must be between 0 and 9")
     if animation_frame_step < 1:
         raise ValueError("Animation frame step must be at least 1")
+
+    if not mesh_objects and not static_text_objects and not export_interactive:
+        operator.report({"WARNING"}, "No mesh objects or enabled static text were available to export")
+        return {"CANCELLED"}
 
     animation_frame = None
     transform_animations = []
@@ -2327,15 +2449,46 @@ def save(
         animation_cycle_interval = (
             float(scene.frame_end - scene.frame_start) / frames_per_second
         )
-    animations_by_object = {
-        id(animation["object"]): animation
-        for animation in transform_animations
-    }
+    # Object pointers in the saved settings can have different Python wrappers.
+    animations_by_object = {a["object"]: a for a in transform_animations}
+    if export_animation:
+        for obj in mesh_objects:
+            if getattr(obj, "vrml_animation_button", None) and obj not in animations_by_object:
+                raise ValueError(
+                    f"{obj.name} has an Animation Button but no exported animation. "
+                    "Check the frame range, Sample Every and export options"
+                )
+
+    ctr_clicks = {}
+    ctr_materials = {}
+    ctr_rig = None
+    kept_live_text = []
+    # Resolve targets after sampling, before opening the destination. Check
+    # evaluated faces and place live text at the same frame as the mesh export.
+    with _temporary_scene_frame(scene, animation_frame):
+        if export_interactive:
+            from . import interactive
+
+            script, events, nodes, ctr_clicks, ctr_materials = interactive.prepare(
+                scene, mesh_objects, use_selection, use_mesh_modifiers, global_matrix,
+                animations_by_object if export_animation else None,
+            )
+            if ctr_materials and (not use_color or color_type != "MATERIAL"):
+                raise ValueError("CTR glow bindings require Colors / Materials and Material Settings")
+            ctr_rig = io.StringIO()
+            interactive.write_rig(ctr_rig.write, script, events, nodes, decimal_places)
+            live_text = {binding.target for binding, _, _, _ in nodes if binding.kind == "TEXT"}
+            kept_live_text = [obj.name for obj in static_text_objects if obj in live_text]
+            static_text_objects = [obj for obj in static_text_objects if obj not in live_text]
+        sensors = _animation_sensors(
+            transform_animations, mesh_objects, ctr_clicks, animation_loop, use_mesh_modifiers
+        )
+    export_objects = mesh_objects + static_text_objects
 
     geometry_cache = {} if geometry_reuse != "OFF" else None
     mesh_data_counts = {}
     if geometry_reuse == "LINKED":
-        for obj in mesh_objects:
+        for obj in export_objects:
             mesh_key = _mesh_data_identity(obj)
             mesh_data_counts[mesh_key] = mesh_data_counts.get(mesh_key, 0) + 1
     reused_geometry_count = 0
@@ -2347,8 +2500,12 @@ def save(
         fw = file.write
         fw("#VRML V2.0 utf8\n")
         fw("# Exported from Blender with the VRML2 Exporter extension\n")
+        if ctr_rig is not None or any(a.get("trigger") == "BUTTON" for a in transform_animations):
+            from . import interactive
 
-        for obj in mesh_objects:
+            interactive.write_world_info(fw, scene.name)
+
+        for obj in export_objects:
             if include_object_comments:
                 fw("\n# Object: %r\n" % obj.name)
             else:
@@ -2362,7 +2519,11 @@ def save(
                     geometry_group = None
                 else:
                     geometry_group = ("LINKED", mesh_key)
-            animation = animations_by_object.get(id(obj))
+            animation = animations_by_object.get(obj) if animations_by_object else None
+            sensor = sensors.get(obj) if sensors else None
+            ctr_material = ctr_materials.get(obj) if ctr_rig is not None else None
+            if sensor and animation is None:
+                fw(f"Group {{\n\tchildren [\n\t\tDEF {sensor} TouchSensor {{ }}\n")
             if animation is not None and animation["has_coordinates"]:
                 object_geometry_cache = None
                 geometry_group = None
@@ -2399,7 +2560,13 @@ def save(
                     if animation is not None and animation["has_material"]
                     else None
                 ),
+                material_name=ctr_material,
+                **({"export_normals": True} if export_normals and not (
+                    animation is not None and animation["has_coordinates"]
+                ) else {}),
             )
+            if sensor and animation is None:
+                fw("\t]\n}\n")
             if animation is not None:
                 fw(f"DEF {animation['transform_name']} Transform {{\n")
                 if animation["has_rotation"] or animation["has_scale"]:
@@ -2431,8 +2598,8 @@ def save(
                     fw("\t\t}\n")
                 else:
                     fw(_indent_block(object_buffer.getvalue(), "\t\t"))
-                if not animation_loop:
-                    fw(f"\t\tDEF {animation['touch_name']} TouchSensor {{ }}\n")
+                if sensor:
+                    fw(f"\t\tDEF {sensor} TouchSensor {{ }}\n")
                 fw("\t]\n")
                 fw("}\n")
 
@@ -2452,10 +2619,18 @@ def save(
     if compact_output:
         _compact_wrl_file(filepath)
 
+    if ctr_rig is not None:
+        # Compact output trims whitespace line by line. Preserve the script's
+        # multiline string exactly, including whitespace inside JS literals.
+        with open(filepath, "a", encoding="utf-8", newline="\n") as file:
+            file.write(ctr_rig.getvalue())
+
     wrz_path = _write_wrz_copy(filepath) if create_wrz else None
 
     bpy_extras.io_utils.path_reference_copy(copy_set)
     message = f"Exported {len(mesh_objects)} mesh object(s) to VRML2"
+    if static_text_objects:
+        message += f"; included {len(static_text_objects)} static text object(s)"
     if reused_geometry_count:
         message += f"; reused {reused_geometry_count} geometries with DEF/USE"
     if transform_animations:
@@ -2488,5 +2663,10 @@ def save(
         )
     if wrz_path is not None:
         message += f"; created {os.path.basename(wrz_path)}"
+    if kept_live_text:
+        labels = ", ".join(kept_live_text[:3])
+        if len(kept_live_text) > 3:
+            labels += f" and {len(kept_live_text) - 3} more"
+        message += f"; kept game-controlled text live ({labels})"
     operator.report({"INFO"}, message)
     return {"FINISHED"}

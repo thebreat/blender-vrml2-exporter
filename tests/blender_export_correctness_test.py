@@ -496,6 +496,65 @@ def check_mirrored_linked_geometry(extension, root):
             bpy.data.meshes.remove(mesh)
 
 
+def check_object_face_sides(extension, root):
+    """Linked meshes with different face-side settings cannot share one DEF."""
+    mesh = bpy.data.meshes.new("Shared Outline")
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    extension.register()
+    try:
+        for index in range(4):
+            obj = bpy.data.objects.new(f"Outline {index}", mesh)
+            bpy.context.scene.collection.objects.link(obj)
+            obj.location.x = index * 2
+            obj.vrml_two_sided_faces = index >= 2
+        bpy.context.view_layer.update()
+        content = export(
+            extension, root / "object-face-sides.wrl", geometry_reuse="LINKED",
+            use_color=False, use_uv=False,
+        )
+        blocks = content.split("# Object: ")[1:]
+        assert len(blocks) == 4, content
+        assert "geometry DEF Geometry_1" in blocks[0] and "solid FALSE" not in blocks[0]
+        assert "geometry USE Geometry_1" in blocks[1]
+        assert "geometry DEF Geometry_2" in blocks[2] and "solid FALSE" in blocks[2]
+        assert "geometry USE Geometry_2" in blocks[3]
+    finally:
+        clear_scene()
+        bpy.data.meshes.remove(mesh)
+        extension.unregister()
+
+
+def check_explicit_normals(extension, root):
+    mesh = bpy.data.meshes.new("Normal Test Mesh")
+    mesh.from_pydata(
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)],
+        [], [(0, 1, 2), (1, 0, 3)],
+    )
+    obj = bpy.data.objects.new("Reflected Hard Edge", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.scale.x = -1
+    bpy.context.view_layer.update()
+    try:
+        contents = export(
+            extension, root / "explicit-normals.wrl", geometry_reuse="OFF",
+            use_color=False, use_uv=False, export_normals=True,
+        )
+        vectors = re.search(r"vector \[([^\]]+)\]", contents)[1].split()
+        normals = [
+            Vector(tuple(map(float, vectors[i:i+3]))) for i in range(0, len(vectors), 3)
+        ]
+        indices = list(map(int, re.search(r"normalIndex \[([^\]]+)\]", contents)[1].split()))
+        assert indices == [0, 0, 0, -1, 1, 1, 1, -1], contents
+        expected = obj.matrix_world.to_3x3().inverted().transposed()
+        for face, normal in zip(mesh.polygons, normals):
+            assert normal.dot(expected @ face.normal) > .999, contents
+        default = export(extension, root / "implicit-normals.wrl", use_color=False, use_uv=False)
+        assert "normal Normal" not in default
+    finally:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+
+
 def main():
     extension = load_extension()
     clear_scene()
@@ -506,6 +565,8 @@ def main():
             check_textured_shape_is_lit(extension, root)
             check_two_sided_faces(extension, root)
             check_mirrored_linked_geometry(extension, root)
+            check_object_face_sides(extension, root)
+            check_explicit_normals(extension, root)
         finally:
             # Leave no fixture behind for a following run, whether or not an
             # assertion above failed.
